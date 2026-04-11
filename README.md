@@ -42,6 +42,7 @@ Together they give you:
 - **Multiple concurrent agent conversations** — each with its own context, each accessible from whatever interface you want
 - **Smart resource management** — sessions spin up when needed, shut down when idle, and resume where they left off
 - **Extensible communication** — because it's WebSocket, not a proprietary UI, you control the interface. Build a web dashboard, connect a Discord bot, pipe in data from other systems, or have agents talk to each other
+- **General-purpose agent hosting** — Claude Code is the runtime, but the agents can be anything. A customer support bot, a devops assistant, a research agent, a home automation supervisor — claude-pool doesn't care what the agent does, it just manages the process. Bring your own CLAUDE.md, skills, MCP servers, and plugins to define what each agent is
 - **ToS compliance** — everything runs through Claude Code's official MCP channel and plugin system. No API key workarounds, no harness replacement. If you were using OpenClaw before Anthropic shut that down, this is how you get that flexibility back within the rules
 
 ## How claude-pool Works
