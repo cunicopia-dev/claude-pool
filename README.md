@@ -120,6 +120,26 @@ ID          Name                      Status      PID       Idle Time     Keep W
 3e8e89b8    my-session                running     12345     10s           no
 ```
 
+### Docker
+
+```bash
+docker compose up -d
+```
+
+This mounts your Claude Code credentials (`~/.claude/.credentials.json`) read-only into the container. The pool manager, Bun, and Claude Code CLI all run inside the container. Session state persists in a Docker volume.
+
+To run without compose:
+
+```bash
+docker build -t claude-pool .
+docker run -d \
+  -v ~/.claude/.credentials.json:/root/.claude/.credentials.json:ro \
+  -v ~/.claude/settings.json:/root/.claude/settings.json:ro \
+  -v ./pool.config.json:/app/pool.config.json:ro \
+  -p 3200:3200 \
+  claude-pool
+```
+
 ## Configuration
 
 Create a `pool.config.json` in the working directory or at `~/.config/claude-pool/config.json`:

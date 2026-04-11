@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.state.json
+pool.config.json
+.git/
+.DS_Store

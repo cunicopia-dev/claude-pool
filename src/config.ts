@@ -53,7 +53,7 @@ export const DEFAULT_CONFIG: PoolConfig = {
     workingDirectory: process.cwd(),
   },
   claudePath: "claude",
-  stateFile: "pool.state.json",
+  stateFile: process.env.CLAUDE_POOL_STATE_FILE ?? "pool.state.json",
   logLevel: "info",
 };
 
