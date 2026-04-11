@@ -2,7 +2,10 @@
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Runtime](https://img.shields.io/badge/runtime-Bun-f9f1e1.svg)](https://bun.sh)
-[![Claude Code](https://img.shields.io/badge/Claude%20Code-session%20pool-7c3aed.svg)](https://docs.anthropic.com/en/docs/claude-code)
+[![Claude Code](https://img.shields.io/badge/Claude%20Code-agent%20runtime-7c3aed.svg)](https://docs.anthropic.com/en/docs/claude-code)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6.svg)](https://www.typescriptlang.org/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 An open, self-hosted alternative to Claude Code's Cowork — run multiple concurrent Claude agent conversations with automatic lifecycle management, accessible from any interface you build.
 
