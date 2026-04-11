@@ -4,22 +4,22 @@
 [![Runtime](https://img.shields.io/badge/runtime-Bun-f9f1e1.svg)](https://bun.sh)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-session%20pool-7c3aed.svg)](https://docs.anthropic.com/en/docs/claude-code)
 
-A session pool manager for Claude Code. Spawn, manage, and lifecycle multiple Claude Code instances from a single process with smart resource management.
+An open, self-hosted alternative to Claude Code's Cowork — run multiple concurrent Claude agent conversations with automatic lifecycle management, accessible from any interface you build.
 
-## The Big Picture
+## What This Is
 
-This project is one half of a self-hosted Claude Code runtime. The other half is [claude-socket](https://github.com/cunicopia-dev/claude-socket).
+Anthropic's Cowork gives you multiple Claude conversations in their UI. claude-pool and [claude-socket](https://github.com/cunicopia-dev/claude-socket) give you the same thing, but self-hosted and extensible.
 
 ```mermaid
 graph LR
-    B1[Browser] <-->|WebSocket| CS1[claude-socket]
-    B2[Phone] <-->|WebSocket| CS2[claude-socket]
-    B3[Agent] <-->|WebSocket| CS3[claude-socket]
+    B1[Your UI] <-->|WebSocket| CS1[claude-socket]
+    B2[Mobile App] <-->|WebSocket| CS2[claude-socket]
+    B3[Another Agent] <-->|WebSocket| CS3[claude-socket]
 
-    subgraph claude-pool
-        CS1 <-->|MCP| S1[Session 1]
-        CS2 <-->|MCP| S2[Session 2]
-        CS3 <-->|MCP| S3[Session 3]
+    subgraph "claude-pool (your machine)"
+        CS1 <-->|MCP| S1[Conversation 1]
+        CS2 <-->|MCP| S2[Conversation 2]
+        CS3 <-->|MCP| S3[Conversation 3]
     end
 
     style B1 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
@@ -33,17 +33,16 @@ graph LR
     style S3 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
 ```
 
-**claude-socket** provides the communication layer — a general-purpose WebSocket bridge that lets anything connect to a Claude Code session. Browsers, mobile apps, bots, other agents. The WebSocket is a persistent, bidirectional channel that outlives any single request and carries any kind of data.
+**claude-socket** is the communication layer. It's a WebSocket bridge that lets anything connect to a Claude Code session — browsers, mobile apps, bots, other agents. The WebSocket is persistent and bidirectional, so it supports long-running conversations and can carry any kind of data, including messages from other agents.
 
-**claude-pool** provides the session lifecycle layer — multiple concurrent Claude Code agent runtimes, each managed as an ephemeral process that spins up on demand, idles down when not in use, and resumes with full conversation history when needed. Smart resource management means you're not burning compute on sessions nobody's using.
+**claude-pool** is the runtime layer. It manages multiple concurrent Claude Code agent processes, spinning them up on demand, idling them down when nobody's using them, and resuming them with full history when someone comes back. You're not locked into one conversation at a time, and you're not wasting resources on idle sessions.
 
-Together they solve two things:
-1. **Any client can talk to Claude Code** — not just a terminal, anything with a WebSocket
-2. **Multiple concurrent agent runtimes** with automatic lifecycle management — sessions spin up, idle down, crash recover, and resume without manual intervention
+Together they give you:
 
-Because the WebSocket accepts any data from any source, this also opens the door to agent-to-agent communication — one Claude Code session can talk to another through the socket layer, making lightweight multi-agent coordination possible without a dedicated protocol.
-
-If you were using OpenClaw or similar third-party harnesses, this is the ToS-compliant way to get that same experience. Everything runs through Claude Code's official MCP channel and plugin system, the way Anthropic designed it.
+- **Multiple concurrent agent conversations** — each with its own context, each accessible from whatever interface you want
+- **Smart resource management** — sessions spin up when needed, shut down when idle, and resume where they left off
+- **Extensible communication** — because it's WebSocket, not a proprietary UI, you control the interface. Build a web dashboard, connect a Discord bot, pipe in data from other systems, or have agents talk to each other
+- **ToS compliance** — everything runs through Claude Code's official MCP channel and plugin system. No API key workarounds, no harness replacement. If you were using OpenClaw before Anthropic shut that down, this is how you get that flexibility back within the rules
 
 ## How claude-pool Works
 
