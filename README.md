@@ -7,11 +7,13 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-An open, self-hosted alternative to Claude Code's Cowork — run multiple concurrent Claude agent conversations with automatic lifecycle management, accessible from any interface you build.
+An open, self-hosted alternative to [Cowork](https://claude.com/product/cowork) — run multiple concurrent Claude agent conversations with automatic lifecycle management, accessible from any interface you build.
 
 ## What This Is
 
-Anthropic's Cowork gives you multiple Claude conversations in their UI. claude-pool and [claude-socket](https://github.com/cunicopia-dev/claude-socket) give you the same thing, but self-hosted and extensible.
+Cowork is Anthropic's desktop product that brings Claude Code's agentic architecture to knowledge work. It runs autonomous multi-step tasks, coordinates parallel workstreams, reads and writes your local files, executes code in a sandboxed VM, schedules recurring tasks, and organizes everything into persistent projects — all from the Claude Desktop app.
+
+claude-pool and [claude-socket](https://github.com/cunicopia-dev/claude-socket) give you a similar foundation, but self-hosted and extensible. You get the same multi-conversation agent runtime, but you control the interface, the communication layer, and what the agents can connect to.
 
 ```mermaid
 graph LR
