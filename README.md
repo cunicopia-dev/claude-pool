@@ -8,6 +8,8 @@ A session pool manager for Claude Code. Spawn, manage, and lifecycle multiple Cl
 
 Sessions spin up on demand, idle down after a configurable timeout, and resume later with full conversation history via Claude Code's native `--resume` flag.
 
+**This project is designed to work alongside [claude-socket](https://github.com/cunicopia-dev/claude-socket).** Together they give you a self-hosted, multi-session Claude Code runtime — claude-socket bridges any app to a Claude Code session over WebSocket, and claude-pool manages the sessions themselves. If you were using OpenClaw or similar third-party harnesses, this is the ToS-compliant way to get that same experience: multiple concurrent agent conversations, each with its own UI, all running through Claude Code's official channel and plugin system.
+
 ## Architecture
 
 ```mermaid
@@ -192,9 +194,37 @@ Each session maps to one Claude Code process. claude-pool:
 - Passes through channels (`--channels`), development channels (`--dangerously-load-development-channels`), plugin directories (`--plugin-dir`), and permission flags
 - Wraps processes in a pseudo-TTY since Claude Code requires one for interactive mode
 
-## Works With claude-socket
+## claude-pool + claude-socket
 
-[claude-socket](https://github.com/cunicopia-dev/claude-socket) is a companion project that bridges WebSocket clients to Claude Code sessions. Together, claude-pool manages the session lifecycle while claude-socket provides the communication layer — giving you a full multi-session, multi-client Claude Code runtime.
+[claude-socket](https://github.com/cunicopia-dev/claude-socket) is the companion project that makes this a complete runtime. Here's how they fit together:
+
+```mermaid
+graph LR
+    B1[Browser] <-->|WebSocket| CS1[claude-socket]
+    B2[Phone] <-->|WebSocket| CS2[claude-socket]
+    B3[Bot] <-->|WebSocket| CS3[claude-socket]
+
+    subgraph claude-pool
+        CS1 <-->|MCP| S1[Session 1]
+        CS2 <-->|MCP| S2[Session 2]
+        CS3 <-->|MCP| S3[Session 3]
+    end
+
+    style B1 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
+    style B2 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
+    style B3 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
+    style CS1 fill:#1a1a2e,stroke:#7c3aed,color:#e5e5e5
+    style CS2 fill:#1a1a2e,stroke:#7c3aed,color:#e5e5e5
+    style CS3 fill:#1a1a2e,stroke:#7c3aed,color:#e5e5e5
+    style S1 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
+    style S2 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
+    style S3 fill:#1a1a2e,stroke:#06b6d4,color:#e5e5e5
+```
+
+- **claude-socket** handles communication — any WebSocket client can talk to a Claude Code session
+- **claude-pool** handles lifecycle — sessions spin up, idle down, crash recover, and resume
+
+Each session runs its own claude-socket instance as a channel plugin, so every session gets its own WebSocket endpoint. Multiple users can each have their own conversation, or share one — all running through Claude Code's official MCP channel system, fully compliant with Anthropic's ToS.
 
 ## Running Tests
 
