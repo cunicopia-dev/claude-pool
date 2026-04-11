@@ -128,13 +128,15 @@ docker compose up -d
 
 This mounts your Claude Code credentials (`~/.claude/.credentials.json`) read-only into the container. The pool manager, Bun, and Claude Code CLI all run inside the container. Session state persists in a Docker volume.
 
+The container runs as a non-root user (claude refuses `--dangerously-skip-permissions` as root). Your credentials are mounted read-only — the container never writes to them.
+
 To run without compose:
 
 ```bash
 docker build -t claude-pool .
 docker run -d \
-  -v ~/.claude/.credentials.json:/root/.claude/.credentials.json:ro \
-  -v ~/.claude/settings.json:/root/.claude/settings.json:ro \
+  -v ~/.claude/.credentials.json:/home/claude-pool/.claude/.credentials.json:ro \
+  -v ~/.claude/settings.json:/home/claude-pool/.claude/settings.json:ro \
   -v ./pool.config.json:/app/pool.config.json:ro \
   -p 3200:3200 \
   claude-pool

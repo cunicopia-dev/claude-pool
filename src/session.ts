@@ -141,8 +141,10 @@ export class Session {
 
     // Wrap in `script` to provide a pseudo-TTY — claude requires a TTY
     // for interactive/continuous mode (otherwise it falls into print mode)
+    // Fall back to /tmp if the configured working directory doesn't exist (e.g. in Docker)
+    const cwd = existsSync(this.config.workingDirectory) ? this.config.workingDirectory : process.cwd();
     const proc = Bun.spawn(["script", "-qc", claudeCmd, "/dev/null"], {
-      cwd: this.config.workingDirectory,
+      cwd,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
