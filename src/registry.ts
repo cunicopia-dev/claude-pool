@@ -1,0 +1,212 @@
+// registry.ts — typed CRUD over the sqlite registry
+
+import type { Database } from "bun:sqlite";
+import {
+  type ConversationRow,
+  type ConversationState,
+  type MessageRow,
+  type MessageRole,
+  type PermissionRequestRow,
+  type PermissionRequestState,
+} from "./db";
+import { shortId } from "./ids";
+
+export interface CreateConversationInput {
+  model: string;
+  title?: string;
+  system_prompt?: string;
+  mcp_servers?: unknown;
+}
+
+export interface AppendMessageInput {
+  conversation_id: string;
+  role: MessageRole;
+  content: string;
+  tool_calls?: unknown;
+}
+
+export interface CreatePermissionRequestInput {
+  conversation_id: string;
+  tool: string;
+  input: unknown;
+}
+
+export class Registry {
+  constructor(private readonly db: Database) {}
+
+  // ── conversations ──────────────────────────────────────────────────────
+
+  createConversation(input: CreateConversationInput): ConversationRow {
+    const id = shortId();
+    const now = Date.now();
+    const mcp = input.mcp_servers === undefined
+      ? null
+      : JSON.stringify(input.mcp_servers);
+
+    this.db.run(
+      `INSERT INTO conversations
+         (id, title, model, system_prompt, mcp_servers, sdk_session_id,
+          state, last_activity, created_at, archived)
+       VALUES (?, ?, ?, ?, ?, NULL, 'idle', ?, ?, 0)`,
+      [
+        id,
+        input.title ?? null,
+        input.model,
+        input.system_prompt ?? null,
+        mcp,
+        now,
+        now,
+      ],
+    );
+
+    return this.getConversation(id)!;
+  }
+
+  getConversation(id: string): ConversationRow | null {
+    const row = this.db
+      .query<ConversationRow, [string]>(
+        `SELECT * FROM conversations WHERE id = ?`,
+      )
+      .get(id);
+    return row ?? null;
+  }
+
+  listConversations(opts: { includeArchived?: boolean } = {}): ConversationRow[] {
+    const where = opts.includeArchived ? "" : "WHERE archived = 0";
+    return this.db
+      .query<ConversationRow, []>(
+        `SELECT * FROM conversations ${where} ORDER BY last_activity DESC`,
+      )
+      .all();
+  }
+
+  setConversationState(id: string, state: ConversationState): void {
+    this.db.run(
+      `UPDATE conversations
+         SET state = ?, last_activity = ?
+       WHERE id = ?`,
+      [state, Date.now(), id],
+    );
+  }
+
+  touchConversation(id: string): void {
+    this.db.run(
+      `UPDATE conversations SET last_activity = ? WHERE id = ?`,
+      [Date.now(), id],
+    );
+  }
+
+  patchConversation(
+    id: string,
+    patch: { title?: string | null; archived?: boolean },
+  ): ConversationRow | null {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+
+    if (patch.title !== undefined) {
+      sets.push("title = ?");
+      values.push(patch.title);
+    }
+    if (patch.archived !== undefined) {
+      sets.push("archived = ?");
+      values.push(patch.archived ? 1 : 0);
+    }
+
+    if (sets.length === 0) return this.getConversation(id);
+
+    values.push(id);
+    this.db.run(
+      `UPDATE conversations SET ${sets.join(", ")} WHERE id = ?`,
+      values,
+    );
+    return this.getConversation(id);
+  }
+
+  deleteConversation(id: string): boolean {
+    const res = this.db.run(`DELETE FROM conversations WHERE id = ?`, [id]);
+    return res.changes > 0;
+  }
+
+  // ── messages ───────────────────────────────────────────────────────────
+
+  appendMessage(input: AppendMessageInput): MessageRow {
+    const id = shortId();
+    const now = Date.now();
+    const tool_calls = input.tool_calls === undefined
+      ? null
+      : JSON.stringify(input.tool_calls);
+
+    this.db.run(
+      `INSERT INTO messages
+         (id, conversation_id, role, content, tool_calls, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [id, input.conversation_id, input.role, input.content, tool_calls, now],
+    );
+
+    this.touchConversation(input.conversation_id);
+
+    return {
+      id,
+      conversation_id: input.conversation_id,
+      role: input.role,
+      content: input.content,
+      tool_calls,
+      created_at: now,
+    };
+  }
+
+  recentMessages(conversation_id: string, limit = 50): MessageRow[] {
+    return this.db
+      .query<MessageRow, [string, number]>(
+        `SELECT * FROM messages
+         WHERE conversation_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(conversation_id, limit)
+      .reverse();
+  }
+
+  // ── permission requests ────────────────────────────────────────────────
+
+  createPermissionRequest(input: CreatePermissionRequestInput): PermissionRequestRow {
+    const id = shortId();
+    const now = Date.now();
+    const inputJson = JSON.stringify(input.input);
+
+    this.db.run(
+      `INSERT INTO permission_requests
+         (id, conversation_id, tool, input, state, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, 'pending', ?, NULL)`,
+      [id, input.conversation_id, input.tool, inputJson, now],
+    );
+
+    return {
+      id,
+      conversation_id: input.conversation_id,
+      tool: input.tool,
+      input: inputJson,
+      state: "pending",
+      created_at: now,
+      resolved_at: null,
+    };
+  }
+
+  resolvePermissionRequest(
+    id: string,
+    decision: Exclude<PermissionRequestState, "pending">,
+  ): PermissionRequestRow | null {
+    this.db.run(
+      `UPDATE permission_requests
+         SET state = ?, resolved_at = ?
+       WHERE id = ? AND state = 'pending'`,
+      [decision, Date.now(), id],
+    );
+    const row = this.db
+      .query<PermissionRequestRow, [string]>(
+        `SELECT * FROM permission_requests WHERE id = ?`,
+      )
+      .get(id);
+    return row ?? null;
+  }
+}
