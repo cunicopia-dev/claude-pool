@@ -14,6 +14,7 @@ import type {
 } from "./protocol";
 import { parseInbound } from "./protocol";
 import { Registry } from "./registry";
+import { handleRest } from "./rest";
 
 // ── logging ────────────────────────────────────────────────────────────────
 
@@ -181,7 +182,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
   const server = Bun.serve<SocketData>({
     port: opts.port,
     hostname: "127.0.0.1",
-    fetch(req, srv) {
+    async fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/ws") {
         const ok = srv.upgrade(req, {
@@ -190,7 +191,8 @@ export function startServer(opts: ServerOptions): ServerHandle {
         if (!ok) return new Response("websocket upgrade failed", { status: 400 });
         return undefined;
       }
-      // REST sidecar lands in the next commit
+      const restRes = await handleRest(req, url, { registry, log });
+      if (restRes) return restRes;
       return new Response("not found", { status: 404 });
     },
     websocket: {
