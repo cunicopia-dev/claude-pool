@@ -1,37 +1,39 @@
-FROM oven/bun:1 AS base
+# claude-pool v2 — single Bun service, no Claude CLI install
+#
+# The runtime auth is inherited from the daemon's environment:
+#   - ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN env var, or
+#   - ~/.claude/.credentials.json mounted into the container
+#
+# Use the compose file in this repo for a sane default mount + env shape.
 
-# Install dependencies (script for PTY wrapping, curl for installer + healthcheck)
-RUN apt-get update && \
-    apt-get install -y curl bsdutils && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
+FROM oven/bun:1-slim AS base
 
-# Install Claude Code CLI as root (native installer, npm is deprecated)
-RUN curl -fsSL https://claude.ai/install.sh | bash
-
-# Create non-root user (claude refuses --dangerously-skip-permissions as root)
-# Copy the full claude installation (binary + symlink) to the new user
-RUN useradd -m -s /bin/bash claude-pool && \
-    mkdir -p /home/claude-pool/.local && \
-    cp -a /root/.local/bin /home/claude-pool/.local/ && \
-    cp -a /root/.local/share /home/claude-pool/.local/ && \
-    chown -R claude-pool:claude-pool /home/claude-pool/.local
-
-USER claude-pool
-ENV HOME=/home/claude-pool
-ENV PATH="/home/claude-pool/.local/bin:${PATH}"
-
-# Fix the symlink to point to the new user's path
-RUN ln -sf /home/claude-pool/.local/share/claude/versions/$(ls /home/claude-pool/.local/share/claude/versions/) /home/claude-pool/.local/bin/claude
-
-# Verify claude is available
-RUN claude --version
+# wget is needed for the HEALTHCHECK; the bun image ships busybox without it
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends wget ca-certificates \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --chown=claude-pool:claude-pool package.json bun.lock ./
-RUN bun install --frozen-lockfile
-COPY --chown=claude-pool:claude-pool src/ ./src/
-COPY --chown=claude-pool:claude-pool tsconfig.json ./
+
+# Install deps as root, copy in source, then drop to bun's non-root user
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
+
+COPY src/ ./src/
+COPY tsconfig.json ./
+
+# /app/state holds pool.db across restarts (mount a volume here)
+RUN mkdir -p /app/state \
+    && chown -R bun:bun /app
+
+USER bun
+ENV POOL_DB=/app/state/pool.db
+ENV POOL_PORT=3200
 
 EXPOSE 3200
 
-CMD ["bun", "run", "src/cli.ts", "start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q -O- http://localhost:3200/api/conversations >/dev/null 2>&1 || exit 1
+
+CMD ["bun", "src/cli.ts"]

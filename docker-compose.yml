@@ -1,3 +1,9 @@
+# claude-pool v2 minimal compose.
+#
+# Auth: pass either ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN as env, or
+# mount your host ~/.claude into the container at /home/bun/.claude (the
+# bun base image's $HOME). Either is fine; both is fine too.
+
 services:
   claude-pool:
     build: .
@@ -5,22 +11,26 @@ services:
     restart: unless-stopped
     ports:
       - "3200:3200"
-    volumes:
-      # Auth — mount your credentials read-only
-      - ~/.claude/.credentials.json:/home/claude-pool/.claude/.credentials.json:ro
-      - ~/.claude/settings.json:/home/claude-pool/.claude/settings.json:ro
-      # Config — mount your pool config
-      - ./pool.config.json:/app/pool.config.json:ro
-      # State — persist session registry across restarts
-      - claude-pool-state:/app/state
     environment:
-      - CLAUDE_POOL_STATE_FILE=/app/state/pool.state.json
+      - POOL_PORT=3200
+      - POOL_DB=/app/state/pool.db
+      - POOL_LOG_LEVEL=info
+      - POOL_WORKERS=4
+      - POOL_PERMISSION_TIMEOUT_SECS=300
+      # Pass auth through. Either of these will get picked up by the SDK.
+      - ANTHROPIC_API_KEY
+      - CLAUDE_CODE_OAUTH_TOKEN
+    volumes:
+      - claude-pool-state:/app/state
+      # Optional: inherit your host's claude credentials. Comment out if
+      # you're using ANTHROPIC_API_KEY instead.
+      - ~/.claude:/home/bun/.claude:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:3200/health > /dev/null"]
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:3200/api/conversations || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 10s
 
 volumes:
   claude-pool-state:
