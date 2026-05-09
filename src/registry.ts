@@ -233,6 +233,21 @@ export class Registry {
     };
   }
 
+  /** find the most recent pending permission_request for a conversation */
+  findPendingPermissionForConversation(
+    conversation_id: string,
+  ): PermissionRequestRow | null {
+    const row = this.db
+      .query<PermissionRequestRow, [string]>(
+        `SELECT * FROM permission_requests
+           WHERE conversation_id = ? AND state = 'pending'
+           ORDER BY created_at DESC
+           LIMIT 1`,
+      )
+      .get(conversation_id);
+    return row ?? null;
+  }
+
   resolvePermissionRequest(
     id: string,
     decision: Exclude<PermissionRequestState, "pending">,

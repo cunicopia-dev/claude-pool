@@ -12,6 +12,8 @@ import type {
   Options,
   PermissionResult,
 } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { shortId } from "./ids";
 import type { WorkerCtx, WorkerFn } from "./server";
 
@@ -34,8 +36,9 @@ export const echoWorker: WorkerFn = async (ctx) => {
     const chunks = chunk(reply, Math.max(1, Math.ceil(reply.length / 3)));
     for (const c of chunks) {
       ctx.emit({ type: "delta", conversation_id: ctx.conversation_id, text: c });
-      // tiny await so the event loop breathes between deltas
-      await Promise.resolve();
+      // a real timer (not just a microtask) so concurrent submits actually
+      // contend on the semaphore — important for the queueing test
+      await new Promise<void>((r) => setTimeout(r, 10));
     }
     ctx.registry.appendMessage({
       conversation_id: ctx.conversation_id,
@@ -55,6 +58,34 @@ function chunk(s: string, size: number): string[] {
   }
   return out;
 }
+
+// ── claude-code binary resolution ──────────────────────────────────────────
+//
+// On most glibc Linux servers (Ubuntu, Debian, Alpine-on-glibc, etc.) the
+// SDK's auto-detection sometimes picks the musl binary which then fails at
+// runtime. We pin the glibc build when present, falling back to musl, then
+// to whatever the SDK can find on its own.
+
+const CLAUDE_BINARY = (() => {
+  // Try the SDK package directly via require.resolve so this works whether
+  // we're invoked from the repo root or via a compiled binary.
+  const candidates: string[] = [];
+  try {
+    // sdk.mjs lives in @anthropic-ai/claude-agent-sdk
+    const sdkPkg = require.resolve("@anthropic-ai/claude-agent-sdk/package.json");
+    const sdkDir = dirname(sdkPkg);
+    // sdkDir = .../node_modules/@anthropic-ai/claude-agent-sdk
+    const nm = resolve(sdkDir, "..");
+    candidates.push(resolve(nm, "claude-agent-sdk-linux-x64", "claude"));
+    candidates.push(resolve(nm, "claude-agent-sdk-linux-x64-musl", "claude"));
+  } catch {
+    // package not resolvable — fall through to undefined so the SDK picks
+  }
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return undefined;
+})();
 
 // ── phase-2 SDK worker ─────────────────────────────────────────────────────
 
@@ -164,6 +195,7 @@ export const sdkWorker: WorkerFn = async (ctx) => {
     const sdkOpts: Options = {
       canUseTool,
       includePartialMessages: true,
+      ...(CLAUDE_BINARY ? { pathToClaudeCodeExecutable: CLAUDE_BINARY } : {}),
       ...(conv.system_prompt ? { systemPrompt: conv.system_prompt } : {}),
       ...(conv.model ? { model: conv.model } : {}),
       ...(conv.sdk_session_id ? { resume: conv.sdk_session_id } : {}),
