@@ -4,6 +4,7 @@
 import { loadConfig } from "./config";
 import { openDb } from "./db";
 import { startServer } from "./server";
+import { sdkWorker } from "./worker";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -12,10 +13,15 @@ async function main(): Promise<void> {
     db,
     port: config.port,
     logLevel: config.logLevel,
+    worker: sdkWorker,
+    workers: config.workers,
+    permissionTimeoutSecs: config.permissionTimeoutSecs,
   });
 
   console.log(
-    `claude-pool v2 | port ${handle.port} | db ${config.dbPath} | log ${config.logLevel}`,
+    `claude-pool v2 | port ${handle.port} | db ${config.dbPath}`
+    + ` | workers ${config.workers}`
+    + ` | log ${config.logLevel}`,
   );
 
   const shutdown = async () => {

@@ -6,6 +6,10 @@ export interface PoolConfig {
   port: number;
   dbPath: string;
   logLevel: LogLevel;
+  /** max concurrent SDK workers across all conversations */
+  workers: number;
+  /** seconds to wait for a permission_response before auto-denying */
+  permissionTimeoutSecs: number;
 }
 
 const LOG_LEVELS: ReadonlySet<LogLevel> = new Set([
@@ -27,10 +31,22 @@ function parsePort(raw: string | undefined, fallback: number): number {
   return n;
 }
 
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = parseInt(raw, 10);
+  if (Number.isNaN(n) || n < 1) return fallback;
+  return n;
+}
+
 export function loadConfig(): PoolConfig {
   return {
     port: parsePort(process.env.POOL_PORT, 3200),
     dbPath: process.env.POOL_DB ?? "./pool.db",
     logLevel: parseLogLevel(process.env.POOL_LOG_LEVEL),
+    workers: parsePositiveInt(process.env.POOL_WORKERS, 4),
+    permissionTimeoutSecs: parsePositiveInt(
+      process.env.POOL_PERMISSION_TIMEOUT_SECS,
+      300,
+    ),
   };
 }

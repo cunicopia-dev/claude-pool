@@ -1,0 +1,368 @@
+// worker.ts — implementations of the WorkerFn contract.
+//
+// `echoWorker` is the phase-1 stub kept alive for the protocol smoke test
+// and the semaphore test. `sdkWorker` is phase 2: real Claude Agent SDK
+// query() with streaming deltas, tool-call persistence, session resume,
+// and permission relay routing.
+
+import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  CanUseTool,
+  McpServerConfig,
+  Options,
+  PermissionResult,
+} from "@anthropic-ai/claude-agent-sdk";
+import { shortId } from "./ids";
+import type { WorkerCtx, WorkerFn } from "./server";
+
+// ── phase-1 stub kept alive for tests ──────────────────────────────────────
+
+/**
+ * Emits a few fake deltas, persists an assistant message, returns. Owns its
+ * own state lifecycle (queued → running → idle) and acquires the
+ * semaphore so it shares the contention-and-queueing path with sdkWorker.
+ */
+export const echoWorker: WorkerFn = async (ctx) => {
+  if (ctx.semaphore.inUse >= ctx.semaphore.size) {
+    ctx.setState("queued");
+  }
+  const release = await ctx.semaphore.acquire();
+  try {
+    ctx.setState("running");
+
+    const reply = `echo: ${ctx.user_content}`;
+    const chunks = chunk(reply, Math.max(1, Math.ceil(reply.length / 3)));
+    for (const c of chunks) {
+      ctx.emit({ type: "delta", conversation_id: ctx.conversation_id, text: c });
+      // tiny await so the event loop breathes between deltas
+      await Promise.resolve();
+    }
+    ctx.registry.appendMessage({
+      conversation_id: ctx.conversation_id,
+      role: "assistant",
+      content: reply,
+    });
+  } finally {
+    ctx.setState("idle");
+    release();
+  }
+};
+
+function chunk(s: string, size: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < s.length; i += size) {
+    out.push(s.slice(i, i + size));
+  }
+  return out;
+}
+
+// ── phase-2 SDK worker ─────────────────────────────────────────────────────
+
+/**
+ * Run a real turn through `@anthropic-ai/claude-agent-sdk`. Owns the
+ * conversation's full lifecycle: state transitions, message persistence,
+ * SDK session_id capture for resume, tool-call persistence on the assistant
+ * row, and routing canUseTool through the permission relay.
+ *
+ * Auth is inherited from the daemon's environment (CLAUDE_CODE_OAUTH_TOKEN /
+ * ANTHROPIC_API_KEY / ~/.claude credentials). Nothing is set here.
+ */
+export const sdkWorker: WorkerFn = async (ctx) => {
+  // declare contention BEFORE we acquire so a queued conversation visibly
+  // sits in `queued` until a slot frees up
+  if (ctx.semaphore.inUse >= ctx.semaphore.size) {
+    ctx.setState("queued");
+  }
+  const release = await ctx.semaphore.acquire();
+
+  // Tool calls accumulate on the assistant row's tool_calls JSON column so
+  // the registry can re-render them on a future fetch. (We do NOT broadcast
+  // tool_use over the wire — that's not in the six message types.)
+  type ToolCallRecord = {
+    id: string;
+    name: string;
+    input: unknown;
+    status: "running" | "done" | "error";
+    result?: string;
+  };
+  const toolCalls: ToolCallRecord[] = [];
+
+  let assistantContent = "";
+  let assistantRowId: string | null = null;
+  let newSessionId: string | null = null;
+  let lastError: string | null = null;
+
+  function persistAssistant(): void {
+    // simple per-event update is acceptable for v2 phase 2 (per brief)
+    if (assistantRowId === null) return;
+    ctx.registry.updateMessage(assistantRowId, {
+      content: assistantContent,
+      tool_calls: toolCalls,
+    });
+  }
+
+  function ensureAssistantRow(): void {
+    if (assistantRowId !== null) return;
+    const row = ctx.registry.appendMessage({
+      conversation_id: ctx.conversation_id,
+      role: "assistant",
+      content: "",
+    });
+    assistantRowId = row.id;
+  }
+
+  try {
+    ctx.setState("running");
+
+    const conv = ctx.registry.getConversation(ctx.conversation_id);
+    if (!conv) {
+      // submit-handler already validated, but guard anyway
+      throw new Error(`conversation ${ctx.conversation_id} vanished`);
+    }
+
+    // mcp_servers: parse the JSON column, validate it's a record-of-configs
+    const mcpServers = parseMcpServers(conv.mcp_servers, ctx.log);
+
+    // canUseTool: bridge each call to the permission relay. Persist a row,
+    // broadcast permission_request, await the resolver — return shape the
+    // SDK expects.
+    const canUseTool: CanUseTool = async (toolName, input, _options) => {
+      const conversationId = ctx.conversation_id;
+      const reqRow = ctx.registry.createPermissionRequest({
+        conversation_id: conversationId,
+        tool: toolName,
+        input,
+      });
+
+      ctx.setState("hand_raised");
+
+      let decision: "allow" | "deny";
+      try {
+        decision = await ctx.awaitPermission({
+          request_id: reqRow.id,
+          conversation_id: conversationId,
+          tool: toolName,
+          input,
+        });
+      } finally {
+        // back to running regardless of which way the answer went
+        ctx.setState("running");
+      }
+
+      if (decision === "allow") {
+        return {
+          behavior: "allow",
+          updatedInput: input,
+        } satisfies PermissionResult;
+      }
+      return {
+        behavior: "deny",
+        message: `denied by claude-pool permission relay (request ${reqRow.id})`,
+      } satisfies PermissionResult;
+    };
+
+    const sdkOpts: Options = {
+      canUseTool,
+      includePartialMessages: true,
+      ...(conv.system_prompt ? { systemPrompt: conv.system_prompt } : {}),
+      ...(conv.model ? { model: conv.model } : {}),
+      ...(conv.sdk_session_id ? { resume: conv.sdk_session_id } : {}),
+      ...(mcpServers ? { mcpServers } : {}),
+    };
+
+    const iter = sdkQuery({
+      prompt: ctx.user_content,
+      options: sdkOpts,
+    });
+
+    // Wire the abort signal: when the daemon shuts down, end the iterator
+    // gracefully. AsyncIterable doesn't have a built-in cancel, so we race
+    // the consumer loop against the abort.
+    const abortHandler = () => {
+      // best-effort: ask the SDK iterator to interrupt if it exposes one
+      try {
+        const q = iter as unknown as { interrupt?: () => Promise<void> };
+        if (typeof q.interrupt === "function") void q.interrupt();
+      } catch {}
+    };
+    if (ctx.abortSignal.aborted) abortHandler();
+    else ctx.abortSignal.addEventListener("abort", abortHandler, { once: true });
+
+    try {
+      for await (const m of iter as AsyncIterable<unknown>) {
+        const ev = m as { type?: string; subtype?: string;
+          session_id?: string; event?: { type?: string; delta?: { type?: string; text?: string }; content_block?: { type?: string; id?: string; name?: string; input?: unknown } };
+          message?: { content?: unknown };
+          parent_tool_use_id?: string | null;
+          result?: unknown;
+        };
+
+        // session_id: captured on the system/init for new sessions, also
+        // present on every message. We persist the first one we see and
+        // hold it as the resume key for the next turn.
+        if (ev.type === "system" && ev.subtype === "init" && typeof ev.session_id === "string") {
+          newSessionId = ev.session_id;
+        }
+
+        const parentId = ev.parent_tool_use_id ?? null;
+
+        // ── streaming text deltas (parent thread only) ─────────────────
+        if (ev.type === "stream_event" && ev.event) {
+          const inner = ev.event;
+          if (
+            inner.type === "content_block_delta"
+            && inner.delta?.type === "text_delta"
+            && typeof inner.delta.text === "string"
+            && !parentId
+          ) {
+            ensureAssistantRow();
+            assistantContent += inner.delta.text;
+            ctx.emit({
+              type: "delta",
+              conversation_id: ctx.conversation_id,
+              text: inner.delta.text,
+            });
+            persistAssistant();
+          }
+          // tool_use start: record on the assistant row
+          if (
+            inner.type === "content_block_start"
+            && inner.content_block?.type === "tool_use"
+            && typeof inner.content_block.id === "string"
+            && typeof inner.content_block.name === "string"
+          ) {
+            toolCalls.push({
+              id: inner.content_block.id,
+              name: inner.content_block.name,
+              input: inner.content_block.input ?? {},
+              status: "running",
+            });
+            ensureAssistantRow();
+            persistAssistant();
+          }
+        }
+
+        // ── final assistant message blocks (catch tool_use input + fallback text) ─
+        if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
+          for (const b of ev.message.content as Array<{ type?: string; text?: string; id?: string; name?: string; input?: unknown }>) {
+            if (!parentId && b?.type === "text" && typeof b.text === "string" && !assistantContent) {
+              ensureAssistantRow();
+              assistantContent += b.text;
+              ctx.emit({
+                type: "delta",
+                conversation_id: ctx.conversation_id,
+                text: b.text,
+              });
+              persistAssistant();
+            }
+            if (b?.type === "tool_use" && typeof b.id === "string") {
+              const existing = toolCalls.find((t) => t.id === b.id);
+              if (existing) {
+                if (b.input != null) existing.input = b.input;
+              } else {
+                toolCalls.push({
+                  id: b.id,
+                  name: b.name ?? "unknown",
+                  input: b.input ?? {},
+                  status: "running",
+                });
+              }
+              ensureAssistantRow();
+              persistAssistant();
+            }
+          }
+        }
+
+        // ── tool_result blocks (user-role) → mark tool call done/error ─
+        if (ev.type === "user" && Array.isArray(ev.message?.content)) {
+          for (const b of ev.message.content as Array<{ type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown }>) {
+            if (b?.type === "tool_result" && typeof b.tool_use_id === "string") {
+              const tc = toolCalls.find((t) => t.id === b.tool_use_id);
+              if (tc) {
+                tc.status = b.is_error ? "error" : "done";
+                const c = b.content;
+                const text = typeof c === "string"
+                  ? c
+                  : Array.isArray(c)
+                  ? c.map((p) => {
+                    if (typeof p === "string") return p;
+                    const obj = p as { text?: string };
+                    return obj?.text ?? "";
+                  }).join("").trim()
+                  : "";
+                tc.result = text.slice(0, 4000);
+                persistAssistant();
+              }
+            }
+          }
+        }
+
+        // ── result message (final aggregate) ───────────────────────────
+        if (ev.type === "result" && ev.subtype === "success" && typeof ev.result === "string" && !assistantContent) {
+          ensureAssistantRow();
+          assistantContent = ev.result;
+          ctx.emit({
+            type: "delta",
+            conversation_id: ctx.conversation_id,
+            text: ev.result,
+          });
+          persistAssistant();
+        }
+      }
+    } finally {
+      ctx.abortSignal.removeEventListener("abort", abortHandler);
+    }
+
+    // persist final assistant content + the session_id for resume
+    if (!assistantRowId) {
+      ensureAssistantRow();
+    }
+    if (assistantContent === "" && lastError === null) {
+      assistantContent = "(no response)";
+    }
+    persistAssistant();
+
+    if (newSessionId) {
+      ctx.registry.setConversationSdkSessionId(ctx.conversation_id, newSessionId);
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    ctx.log("error", `sdkWorker for ${ctx.conversation_id} threw:`, lastError);
+    // best-effort persist whatever we accumulated, with the error appended
+    if (assistantRowId !== null) {
+      assistantContent = (assistantContent + `\n\n[error: ${lastError}]`).trim();
+      persistAssistant();
+    }
+  } finally {
+    ctx.setState("idle");
+    release();
+  }
+};
+
+// ── helpers ────────────────────────────────────────────────────────────────
+
+function parseMcpServers(
+  raw: string | null,
+  log: WorkerCtx["log"],
+): Record<string, McpServerConfig> | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    log("warn", "mcp_servers: invalid JSON, ignoring:", e);
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    log("warn", "mcp_servers: must be an object map; ignoring");
+    return null;
+  }
+  // We trust the SDK to validate per-server config shape — feeding it an
+  // object map is enough.
+  return parsed as Record<string, McpServerConfig>;
+}
+
+// keep a stable id helper available if the SDK ever fails to surface one
+export function makeFallbackToolUseId(): string {
+  return `tu_${shortId()}`;
+}

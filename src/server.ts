@@ -1,11 +1,19 @@
-// server.ts — Bun.serve handling websocket protocol + (later) REST sidecar
+// server.ts — Bun.serve handling websocket protocol + REST sidecar.
 //
-// phase 1: websocket only with the six-message protocol. the worker is a
-// stub that echoes — real Claude Agent SDK wiring lands in phase 2.
+// The server owns three pieces of cross-cutting state:
+//
+//   1. Subscriber map: which sockets get fan-out for which conversation.
+//   2. Semaphore: bounds concurrent worker count across the whole daemon.
+//   3. Permission relay: request_id → { resolve, reject } so the SDK's
+//      canUseTool callback can await a `permission_response` from any UI.
+//
+// The worker (sdkWorker / echoWorker) owns its own lifecycle: status
+// transitions, message persistence, semaphore acquisition, abort wiring.
 
 import type { Server, ServerWebSocket } from "bun";
 import type { Database } from "bun:sqlite";
 import type { LogLevel } from "./config";
+import type { ConversationState } from "./db";
 import type {
   OutboundMessage,
   PermissionResponseMessage,
@@ -15,6 +23,8 @@ import type {
 import { parseInbound } from "./protocol";
 import { Registry } from "./registry";
 import { handleRest } from "./rest";
+import { createSemaphore, type Semaphore } from "./semaphore";
+import { echoWorker } from "./worker";
 
 // ── logging ────────────────────────────────────────────────────────────────
 
@@ -38,11 +48,49 @@ function makeLogger(min: LogLevel) {
   };
 }
 
+export type Logger = (level: LogLevel, ...args: unknown[]) => void;
+
 // ── per-socket state ───────────────────────────────────────────────────────
 
 interface SocketData {
   /** conversation_ids this socket is subscribed to */
   subscriptions: Set<string>;
+}
+
+// ── permission relay ──────────────────────────────────────────────────────
+
+export interface PendingPermission {
+  conversation_id: string;
+  resolve: (decision: "allow" | "deny") => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+// ── worker contract ───────────────────────────────────────────────────────
+
+export type WorkerFn = (ctx: WorkerCtx) => Promise<void>;
+
+export interface WorkerCtx {
+  registry: Registry;
+  conversation_id: string;
+  user_content: string;
+  /** fan an outbound message to subscribers of this conversation */
+  emit: (msg: OutboundMessage) => void;
+  /** broadcast a `status` message and persist the new state in one shot */
+  setState: (state: ConversationState) => void;
+  /** semaphore guarding worker concurrency */
+  semaphore: Semaphore;
+  /** signals when the daemon is shutting down */
+  abortSignal: AbortSignal;
+  /** wait for an out-of-band permission decision */
+  awaitPermission: (req: {
+    request_id: string;
+    conversation_id: string;
+    tool: string;
+    input: unknown;
+  }) => Promise<"allow" | "deny">;
+  /** structured logger (level-prefixed) */
+  log: Logger;
 }
 
 // ── the server ─────────────────────────────────────────────────────────────
@@ -51,8 +99,12 @@ export interface ServerOptions {
   db: Database;
   port: number;
   logLevel: LogLevel;
-  /** override the worker for tests; defaults to the echo stub */
+  /** override the worker for tests; defaults to sdkWorker via cli.ts */
   worker?: WorkerFn;
+  /** semaphore size; default 4 */
+  workers?: number;
+  /** permission timeout (seconds); default 300 */
+  permissionTimeoutSecs?: number;
 }
 
 export interface ServerHandle {
@@ -60,26 +112,24 @@ export interface ServerHandle {
   registry: Registry;
   /** the actual port (useful when port=0 was passed) */
   port: number;
+  semaphore: Semaphore;
+  /** count of pending permission awaiters (test hook) */
+  pendingPermissionCount: () => number;
   stop: () => Promise<void>;
-}
-
-/** what runs when a `submit` lands. phase 2 swaps the stub for SDK query(). */
-export type WorkerFn = (ctx: WorkerCtx) => Promise<void>;
-
-export interface WorkerCtx {
-  registry: Registry;
-  conversation_id: string;
-  user_content: string;
-  /** fan an outbound message to all sockets subscribed to this conversation */
-  emit: (msg: OutboundMessage) => void;
 }
 
 export function startServer(opts: ServerOptions): ServerHandle {
   const log = makeLogger(opts.logLevel);
   const registry = new Registry(opts.db);
+  const semaphore = createSemaphore(opts.workers ?? 4);
+  const permissionTimeoutMs = (opts.permissionTimeoutSecs ?? 300) * 1000;
+  const abortController = new AbortController();
 
   // conversation_id → set of subscribed sockets
   const subscribers = new Map<string, Set<ServerWebSocket<SocketData>>>();
+  // request_id → pending permission resolver
+  const pending = new Map<string, PendingPermission>();
+
   const worker: WorkerFn = opts.worker ?? echoWorker;
 
   function broadcast(conversation_id: string, msg: OutboundMessage): void {
@@ -103,6 +153,56 @@ export function startServer(opts: ServerOptions): ServerHandle {
     ws.data.subscriptions.clear();
   }
 
+  function setConversationState(
+    conversation_id: string,
+    state: ConversationState,
+  ): void {
+    registry.setConversationState(conversation_id, state);
+    broadcast(conversation_id, {
+      type: "status",
+      conversation_id,
+      state,
+    });
+  }
+
+  function awaitPermission(req: {
+    request_id: string;
+    conversation_id: string;
+    tool: string;
+    input: unknown;
+  }): Promise<"allow" | "deny"> {
+    return new Promise<"allow" | "deny">((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const slot = pending.get(req.request_id);
+        if (!slot) return;
+        pending.delete(req.request_id);
+        log(
+          "warn",
+          `permission ${req.request_id} timed out after ${permissionTimeoutMs}ms; auto-deny`,
+        );
+        // persist a 'denied' resolution so the DB row matches reality
+        registry.resolvePermissionRequest(req.request_id, "denied");
+        slot.resolve("deny");
+        void reject; // satisfy lint; we don't reject — we resolve "deny"
+      }, permissionTimeoutMs);
+
+      pending.set(req.request_id, {
+        conversation_id: req.conversation_id,
+        resolve,
+        reject,
+        timer,
+      });
+
+      broadcast(req.conversation_id, {
+        type: "permission_request",
+        request_id: req.request_id,
+        conversation_id: req.conversation_id,
+        tool: req.tool,
+        input: req.input,
+      });
+    });
+  }
+
   async function handleSubmit(
     ws: ServerWebSocket<SocketData>,
     msg: SubmitMessage,
@@ -113,36 +213,34 @@ export function startServer(opts: ServerOptions): ServerHandle {
       return;
     }
 
-    // persist the user turn
+    // user message persisted up front, before any state transition, so that
+    // even a worker that throws on entry still has the user turn on disk.
     registry.appendMessage({
       conversation_id: msg.conversation_id,
       role: "user",
       content: msg.content,
     });
-    registry.setConversationState(msg.conversation_id, "running");
-    broadcast(msg.conversation_id, {
-      type: "status",
-      conversation_id: msg.conversation_id,
-      state: "running",
-    });
 
-    // run the worker (stub today, SDK tomorrow)
     try {
       await worker({
         registry,
         conversation_id: msg.conversation_id,
         user_content: msg.content,
         emit: (out) => broadcast(msg.conversation_id, out),
+        setState: (state) => setConversationState(msg.conversation_id, state),
+        semaphore,
+        abortSignal: abortController.signal,
+        awaitPermission,
+        log,
       });
     } catch (err) {
       log("error", `worker for ${msg.conversation_id} threw:`, err);
-    } finally {
-      registry.setConversationState(msg.conversation_id, "idle");
-      broadcast(msg.conversation_id, {
-        type: "status",
-        conversation_id: msg.conversation_id,
-        state: "idle",
-      });
+      // worker should have already cleaned up; ensure idle as a safety net.
+      try {
+        setConversationState(msg.conversation_id, "idle");
+      } catch (e2) {
+        log("error", "post-error idle set failed:", e2);
+      }
     }
     // unused param hint
     void ws;
@@ -168,15 +266,33 @@ export function startServer(opts: ServerOptions): ServerHandle {
     _ws: ServerWebSocket<SocketData>,
     msg: PermissionResponseMessage,
   ): void {
-    // TODO(phase 2): resolve the pending promise the SDK's canUseTool
-    // callback is awaiting on. for now, just log and update the row.
+    const slot = pending.get(msg.request_id);
     const decision = msg.decision === "allow" ? "allowed" : "denied";
-    const resolved = registry.resolvePermissionRequest(msg.request_id, decision);
-    if (!resolved) {
-      log("warn", `permission_response for unknown request ${msg.request_id}`);
-    } else {
-      log("info", `permission ${msg.request_id} → ${decision}`);
+
+    // persist the DB row regardless — keeps an audit trail even if no
+    // promise was waiting (e.g. a duplicate response or a request the
+    // resolver Map already cleared on timeout).
+    const row = registry.resolvePermissionRequest(msg.request_id, decision);
+
+    if (!slot) {
+      if (!row) {
+        log(
+          "warn",
+          `permission_response for unknown request ${msg.request_id}`,
+        );
+      } else {
+        log(
+          "info",
+          `permission ${msg.request_id} late response → ${decision}`,
+        );
+      }
+      return;
     }
+
+    clearTimeout(slot.timer);
+    pending.delete(msg.request_id);
+    slot.resolve(msg.decision);
+    log("info", `permission ${msg.request_id} → ${decision}`);
   }
 
   const server = Bun.serve<SocketData>({
@@ -196,7 +312,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
       return new Response("not found", { status: 404 });
     },
     websocket: {
-      open(ws) {
+      open(_ws) {
         log("debug", "ws open");
       },
       message(ws, raw) {
@@ -227,48 +343,23 @@ export function startServer(opts: ServerOptions): ServerHandle {
 
   log("info", `claude-pool v2 listening on http://127.0.0.1:${server.port}`);
 
-  // server.port is `number | undefined` in the Bun types (undefined for
-  // unix-socket servers); we always bind a TCP port, so coerce.
   const port = server.port ?? opts.port;
 
   return {
     server,
     registry,
     port,
+    semaphore,
+    pendingPermissionCount: () => pending.size,
     stop: async () => {
+      // signal in-flight workers, drain pending permissions as denies
+      abortController.abort();
+      for (const [id, slot] of pending) {
+        clearTimeout(slot.timer);
+        slot.resolve("deny");
+        pending.delete(id);
+      }
       server.stop(true);
     },
   };
-}
-
-// ── stub worker ────────────────────────────────────────────────────────────
-//
-// emits a few fake deltas, persists an assistant message, returns. status
-// transitions are owned by the caller.
-//
-// TODO(phase 2): replace with @anthropic-ai/claude-agent-sdk query() driving
-// real model output, and wire canUseTool to the permission relay.
-
-async function echoWorker(ctx: WorkerCtx): Promise<void> {
-  const reply = `echo: ${ctx.user_content}`;
-  // chunk it into a couple of deltas so the protocol exercise is real
-  const chunks = chunk(reply, Math.max(1, Math.ceil(reply.length / 3)));
-  for (const c of chunks) {
-    ctx.emit({ type: "delta", conversation_id: ctx.conversation_id, text: c });
-    // tiny await to let event loop breathe; not load-bearing
-    await Promise.resolve();
-  }
-  ctx.registry.appendMessage({
-    conversation_id: ctx.conversation_id,
-    role: "assistant",
-    content: reply,
-  });
-}
-
-function chunk(s: string, size: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < s.length; i += size) {
-    out.push(s.slice(i, i + size));
-  }
-  return out;
 }

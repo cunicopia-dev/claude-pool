@@ -155,6 +155,47 @@ export class Registry {
     };
   }
 
+  updateMessage(
+    id: string,
+    patch: { content?: string; tool_calls?: unknown },
+  ): MessageRow | null {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+
+    if (patch.content !== undefined) {
+      sets.push("content = ?");
+      values.push(patch.content);
+    }
+    if (patch.tool_calls !== undefined) {
+      sets.push("tool_calls = ?");
+      values.push(patch.tool_calls === null ? null : JSON.stringify(patch.tool_calls));
+    }
+
+    if (sets.length === 0) {
+      return this.db
+        .query<MessageRow, [string]>(`SELECT * FROM messages WHERE id = ?`)
+        .get(id) ?? null;
+    }
+
+    values.push(id);
+    this.db.run(`UPDATE messages SET ${sets.join(", ")} WHERE id = ?`, values);
+
+    const row = this.db
+      .query<MessageRow, [string]>(`SELECT * FROM messages WHERE id = ?`)
+      .get(id);
+    if (row) this.touchConversation(row.conversation_id);
+    return row ?? null;
+  }
+
+  setConversationSdkSessionId(id: string, sdk_session_id: string): void {
+    this.db.run(
+      `UPDATE conversations
+         SET sdk_session_id = ?, last_activity = ?
+       WHERE id = ?`,
+      [sdk_session_id, Date.now(), id],
+    );
+  }
+
   recentMessages(conversation_id: string, limit = 50): MessageRow[] {
     return this.db
       .query<MessageRow, [string, number]>(
