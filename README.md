@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Runtime](https://img.shields.io/badge/runtime-Bun-f9f1e1.svg)](https://bun.sh)
-[![Status](https://img.shields.io/badge/status-v2%20phase%201-orange.svg)](#status)
+[![Status](https://img.shields.io/badge/status-v2%20phase%202-green.svg)](#status)
 
 The agent runtime for the [Claude Agent SDK](https://docs.anthropic.com/en/api/agent-sdk).
 
@@ -13,10 +13,10 @@ The agent runtime for the [Claude Agent SDK](https://docs.anthropic.com/en/api/a
 ## What this is
 
 claude-pool is a single daemon that hosts many concurrent agentic
-conversations. Each conversation has its own state, history, and
-configuration. Clients drive turns over WebSocket and stream output back.
-When a conversation's tool wants to run, the approval prompt is routed
-to whichever UI initiated the turn — not silently auto-approved, not
+conversations. Each conversation has its own state, history, and SDK
+session. Clients drive turns over WebSocket and stream output back. When
+a conversation's tool wants to run, the approval prompt is routed to
+whichever UI initiated the turn — not silently auto-approved, not
 swallowed by a headless flag.
 
 The protocol is the contract. claude-pool-ui will be the reference
@@ -49,20 +49,22 @@ WebSocket for everything client-facing.
 
 ## Status
 
-**Phase 1 (this branch).** Skeleton is bootable. SQLite registry, the
-six-message wire protocol over WebSocket, REST management sidecar,
-subscriber fanout, and a smoke test. The worker is **stubbed** — a
-`submit` produces an `echo: <content>` reply back through the protocol
-so a client can be exercised end-to-end.
+**Phase 2 (this branch).** Real `@anthropic-ai/claude-agent-sdk`
+worker. SDK `query()` runs each turn, streaming text deltas and
+persisting tool calls onto the assistant message. The `canUseTool`
+callback is bridged to the `permission_request` / `permission_response`
+flow, so any subscribed UI can answer prompts. Sessions resume via
+`sdk_session_id` between turns. Workers are bounded by a semaphore
+(default 4). The echo worker stays around for the protocol smoke test.
 
-**Phase 2.** Real worker: `@anthropic-ai/claude-agent-sdk` `query()`
-wired up, `canUseTool` callback bridged to the `permission_request` /
-`permission_response` flow, MCP server configs honored, conversations
-resumed via `sdk_session_id`.
+**Carried into phase 3:** `tool_use` as a separate protocol message
+(today tool calls only flow into the assistant row's `tool_calls`
+column), log shipping beyond stdout, multi-tenant auth.
 
 ## Install + run
 
-Requires [Bun](https://bun.sh) 1.0+.
+Requires [Bun](https://bun.sh) 1.0+ and Claude Agent SDK auth (see
+[Auth](#auth) below).
 
 ```bash
 bun install
@@ -70,7 +72,7 @@ bun run start
 ```
 
 ```
-claude-pool v2 | port 3200 | db ./pool.db | log info
+claude-pool v2 | port 3200 | db ./pool.db | workers 4 | log info
 ```
 
 Configure with environment variables:
@@ -80,9 +82,23 @@ Configure with environment variables:
 | `POOL_PORT` | `3200` | TCP port for HTTP + WebSocket |
 | `POOL_DB` | `./pool.db` | SQLite file path |
 | `POOL_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `POOL_WORKERS` | `4` | Max concurrent SDK turns |
+| `POOL_PERMISSION_TIMEOUT_SECS` | `300` | Seconds before unanswered permission requests auto-deny |
 
 The daemon binds `127.0.0.1` only. There is no authentication; expose
 via your own reverse proxy or VPN if you need it on the network.
+
+## Auth
+
+The Claude Agent SDK inherits credentials from the daemon's environment.
+Any of the following work, in order of preference:
+
+- `CLAUDE_CODE_OAUTH_TOKEN` env var
+- `ANTHROPIC_API_KEY` env var
+- `~/.claude/.credentials.json` file (the same one Claude Code creates
+  when you log in via `claude login`)
+
+Pick one. Don't pass auth flags to claude-pool — it doesn't take any.
 
 ## Wire protocol
 
@@ -112,7 +128,7 @@ message types, three each direction.
 {"type":"delta","conversation_id":"c-7","text":"hi "}
 
 // "raise hand" — a tool wants to run, awaiting decision
-{"type":"permission_request","request_id":"p-1","conversation_id":"c-7","tool":"bash","input":{...}}
+{"type":"permission_request","request_id":"p-1","conversation_id":"c-7","tool":"bash","input":{}}
 ```
 
 That's the whole surface. Subscribe to a conversation to receive its
@@ -147,15 +163,46 @@ Stored in SQLite (`bun:sqlite`, no extra dependency). Three tables:
 Schema migrations are gated on `PRAGMA user_version`. The DB file is
 created on first boot; nothing else to set up.
 
+## Docker
+
+```yaml
+services:
+  claude-pool:
+    image: claude-pool
+    build: .
+    ports: ["3200:3200"]
+    environment:
+      - ANTHROPIC_API_KEY
+    volumes:
+      - claude-pool-state:/app/state
+      - ~/.claude:/home/bun/.claude:ro  # optional, alternative to env
+volumes:
+  claude-pool-state:
+```
+
+`docker-compose.yml` in this repo has the full version with healthcheck
+and tunable env vars.
+
 ## Testing
 
 ```bash
-bun test tests/protocol.test.ts
+bun test
 ```
 
-The smoke test boots a real server on a random port, opens a real
-WebSocket, drives a real `submit`, and asserts the protocol roundtrip
-plus the persisted user/assistant message rows. No mocks.
+Four suites:
+
+- `protocol.test.ts` — phase 1 echo-worker smoke over the real protocol
+- `semaphore.test.ts` — primitive ordering + back-to-back submit queueing
+- `permission.test.ts` — permission relay close-the-loop, allow + deny + late-response paths
+- `sdk_worker.test.ts` — real SDK turn (calculator system prompt, asserts answer + session resume); skips when no SDK auth is present
+
+## Known issues
+
+- `bun build --compile` runs but the resulting binary may not work for
+  every environment because the SDK ships native binaries (`claude`)
+  in `node_modules` that the compiled binary still depends on at runtime.
+  For now, prefer `bun run src/cli.ts` or the Docker image. Shipping a
+  fully self-contained single binary is a phase 3 problem.
 
 ## License
 
