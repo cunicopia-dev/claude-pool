@@ -89,13 +89,27 @@ export interface ToolResultMessage {
   content: string;
 }
 
+/** Sent to a client whose request we cannot honor (e.g. submit against
+ * a conversation that doesn't exist). Delivered to the originating
+ * socket only, NOT broadcast — there are no subscribers for an unknown
+ * conversation_id, and even if there were, this is a per-request
+ * failure, not a fan-out event. `code` is a stable machine-readable
+ * tag; `message` is freeform for logs/UIs. */
+export interface ErrorMessage {
+  type: "error";
+  conversation_id: string | null;
+  code: "unknown_conversation" | "internal";
+  message: string;
+}
+
 export type OutboundMessage =
   | StatusMessage
   | DeltaMessage
   | PermissionRequestMessage
   | ToolUseMessage
   | ToolUseUpdateMessage
-  | ToolResultMessage;
+  | ToolResultMessage
+  | ErrorMessage;
 
 // ── parsing ────────────────────────────────────────────────────────────────
 

@@ -37,7 +37,18 @@ export interface CreatePermissionRequestInput {
 }
 
 export class Registry {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: Database) {
+    // Reap any conversations left in a non-idle state from a previous
+    // process. If the daemon crashed mid-turn, those rows would still
+    // claim state='running' and UIs would hang waiting for the worker
+    // that no longer exists. The worker is the only writer of
+    // non-idle states, so on startup nothing is legitimately running.
+    this.db.run(
+      `UPDATE conversations
+         SET state = 'idle'
+       WHERE state IN ('queued', 'running', 'hand_raised')`,
+    );
+  }
 
   // ── conversations ──────────────────────────────────────────────────────
 
@@ -213,6 +224,38 @@ export class Registry {
       )
       .all(conversation_id, limit)
       .reverse();
+  }
+
+  /** First user message's content trimmed to a one-line preview. Used
+   * by sidebar listings so the title isn't the only hint about what a
+   * chat is about. Returns null if the conversation has no user
+   * message yet. */
+  firstUserMessagePreview(conversation_id: string, maxLen = 120): string | null {
+    const row = this.db
+      .query<{ content: string }, [string]>(
+        `SELECT content FROM messages
+           WHERE conversation_id = ? AND role = 'user'
+           ORDER BY created_at ASC
+           LIMIT 1`,
+      )
+      .get(conversation_id);
+    if (!row) return null;
+    const oneLine = row.content.replace(/\s+/g, " ").trim();
+    return oneLine.length > maxLen
+      ? oneLine.slice(0, maxLen - 1) + "…"
+      : oneLine;
+  }
+
+  /** Count of all persisted messages for a conversation (any role).
+   * Indexed by (conversation_id, created_at), so this is O(log n) per
+   * row even at large scale. */
+  messageCount(conversation_id: string): number {
+    const row = this.db
+      .query<{ n: number }, [string]>(
+        `SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?`,
+      )
+      .get(conversation_id);
+    return row?.n ?? 0;
   }
 
   // ── permission requests ────────────────────────────────────────────────

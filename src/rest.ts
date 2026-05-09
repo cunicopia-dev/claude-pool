@@ -4,8 +4,14 @@
 // payloads are json, no auth (daemon binds to localhost only).
 
 import type { LogLevel } from "./config";
-import type { ConversationRow, MessageRow } from "./db";
+import type { ConversationRow, MessageRow, PermissionRequestRow } from "./db";
 import type { Registry } from "./registry";
+
+/** Default message limit on GET /api/conversations/:id. Bumped from 50
+ * because c4 (the only client today) wants the full visible history
+ * and personal-use conversations stay well under this. Override per
+ * request via `?limit=N`. */
+const DEFAULT_MESSAGE_LIMIT = 500;
 
 const JSON_HEADERS = { "Content-Type": "application/json" } as const;
 
@@ -71,14 +77,19 @@ export async function handleRest(
         | (typeof VALID_PM)[number]
         | undefined,
     });
-    return json(serializeConversation(conv), 201);
+    return json(serializeConversation(conv, registry), 201);
   }
 
   // GET /api/conversations
   if (url.pathname === "/api/conversations" && req.method === "GET") {
     const includeArchived = url.searchParams.get("archived") === "1";
+    const withPreview = url.searchParams.get("with_preview") === "1";
     const rows = registry.listConversations({ includeArchived });
-    return json({ conversations: rows.map(serializeConversation) });
+    return json({
+      conversations: rows.map((row) =>
+        serializeConversation(row, registry, { withPreview }),
+      ),
+    });
   }
 
   // /api/conversations/:id
@@ -89,8 +100,13 @@ export async function handleRest(
     if (req.method === "GET") {
       const conv = registry.getConversation(id);
       if (!conv) return notFound();
-      const messages = registry.recentMessages(id, 50).map(serializeMessage);
-      return json({ ...serializeConversation(conv), messages });
+      const limitRaw = url.searchParams.get("limit");
+      const limit = parsePositiveInt(limitRaw, DEFAULT_MESSAGE_LIMIT);
+      const messages = registry.recentMessages(id, limit).map(serializeMessage);
+      return json({
+        ...serializeConversation(conv, registry, { withPreview: true }),
+        messages,
+      });
     }
 
     if (req.method === "PATCH") {
@@ -114,7 +130,7 @@ export async function handleRest(
       }
       const updated = registry.patchConversation(id, patch);
       if (!updated) return notFound();
-      return json(serializeConversation(updated));
+      return json(serializeConversation(updated, registry));
     }
 
     if (req.method === "DELETE") {
@@ -127,6 +143,13 @@ export async function handleRest(
   }
 
   return notFound();
+}
+
+function parsePositiveInt(raw: string | null, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return n;
 }
 
 async function readJson(req: Request): Promise<unknown> {
@@ -142,7 +165,14 @@ async function readJson(req: Request): Promise<unknown> {
 // translate sqlite rows into the wire shape: parse JSON columns, surface
 // `archived` as a boolean instead of 0/1.
 
-export function serializeConversation(row: ConversationRow): {
+export interface SerializedPendingPermission {
+  request_id: string;
+  tool: string;
+  input: unknown;
+  created_at: number;
+}
+
+export interface SerializedConversation {
   id: string;
   title: string | null;
   model: string;
@@ -154,8 +184,25 @@ export function serializeConversation(row: ConversationRow): {
   created_at: number;
   archived: boolean;
   permission_mode: ConversationRow["permission_mode"];
-} {
-  return {
+  /** Total persisted messages (any role). Cheap O(log n) count. */
+  message_count: number;
+  /** Most recent unresolved permission_request, or null. Surfacing
+   * this on the conversation row replaces the c4-side
+   * `pending_permission_request` cache: pool is the only writer of
+   * permission state, so the conversation always knows. */
+  pending_permission: SerializedPendingPermission | null;
+  /** First user message, one-line, trimmed. Only included when the
+   * caller asked for it (`?with_preview=1` on listing or always on
+   * detail), since it's a separate query per row. */
+  preview?: string | null;
+}
+
+export function serializeConversation(
+  row: ConversationRow,
+  registry: Registry,
+  opts: { withPreview?: boolean } = {},
+): SerializedConversation {
+  const out: SerializedConversation = {
     id: row.id,
     title: row.title,
     model: row.model,
@@ -167,6 +214,26 @@ export function serializeConversation(row: ConversationRow): {
     created_at: row.created_at,
     archived: row.archived === 1,
     permission_mode: row.permission_mode,
+    message_count: registry.messageCount(row.id),
+    pending_permission: serializePending(
+      registry.findPendingPermissionForConversation(row.id),
+    ),
+  };
+  if (opts.withPreview) {
+    out.preview = registry.firstUserMessagePreview(row.id);
+  }
+  return out;
+}
+
+function serializePending(
+  row: PermissionRequestRow | null,
+): SerializedPendingPermission | null {
+  if (!row) return null;
+  return {
+    request_id: row.id,
+    tool: row.tool,
+    input: safeParse(row.input),
+    created_at: row.created_at,
   };
 }
 

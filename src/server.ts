@@ -210,6 +210,24 @@ export function startServer(opts: ServerOptions): ServerHandle {
     const conv = registry.getConversation(msg.conversation_id);
     if (!conv) {
       log("warn", `submit for unknown conversation ${msg.conversation_id}`);
+      // Surface the rejection back to the originating socket. Prior
+      // behavior was a silent log line, which let clients (notably c4)
+      // hang their UI on a turn the pool never started. broadcast()
+      // can't help here — there are no subscribers for an id that
+      // doesn't exist, and even if there were, this is a per-request
+      // failure not a fan-out event.
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            conversation_id: msg.conversation_id,
+            code: "unknown_conversation",
+            message: `submit for unknown conversation ${msg.conversation_id}`,
+          } satisfies OutboundMessage),
+        );
+      } catch (err) {
+        log("warn", "failed to deliver unknown_conversation error frame:", err);
+      }
       return;
     }
 
