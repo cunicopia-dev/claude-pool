@@ -6,6 +6,7 @@ import {
   type ConversationState,
   type MessageRow,
   type MessageRole,
+  type PermissionMode,
   type PermissionRequestRow,
   type PermissionRequestState,
 } from "./db";
@@ -16,6 +17,10 @@ export interface CreateConversationInput {
   title?: string;
   system_prompt?: string;
   mcp_servers?: unknown;
+  /** SDK permission mode for this conversation. Defaults to 'default'
+   * (canUseTool relay runs); clients can opt into 'bypassPermissions'
+   * to skip the relay entirely. */
+  permission_mode?: PermissionMode;
 }
 
 export interface AppendMessageInput {
@@ -42,12 +47,13 @@ export class Registry {
     const mcp = input.mcp_servers === undefined
       ? null
       : JSON.stringify(input.mcp_servers);
+    const permissionMode: PermissionMode = input.permission_mode ?? "default";
 
     this.db.run(
       `INSERT INTO conversations
          (id, title, model, system_prompt, mcp_servers, sdk_session_id,
-          state, last_activity, created_at, archived)
-       VALUES (?, ?, ?, ?, ?, NULL, 'idle', ?, ?, 0)`,
+          state, last_activity, created_at, archived, permission_mode)
+       VALUES (?, ?, ?, ?, ?, NULL, 'idle', ?, ?, 0, ?)`,
       [
         id,
         input.title ?? null,
@@ -56,6 +62,7 @@ export class Registry {
         mcp,
         now,
         now,
+        permissionMode,
       ],
     );
 

@@ -10,6 +10,17 @@ export type ConversationState = "idle" | "queued" | "running" | "hand_raised";
 export type PermissionRequestState = "pending" | "allowed" | "denied";
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
+/** Mirrors @anthropic-ai/claude-agent-sdk's PermissionMode. `default` is
+ * the existing canUseTool relay path (every tool call awaits a UI
+ * decision). `bypassPermissions` skips the relay entirely and lets the
+ * SDK run tools without prompting — used by trusted local UIs (e.g. c4
+ * on the home server) that don't want a permission gate per call. */
+export type PermissionMode =
+  | "default"
+  | "acceptEdits"
+  | "plan"
+  | "bypassPermissions";
+
 export interface ConversationRow {
   id: string;
   title: string | null;
@@ -21,6 +32,7 @@ export interface ConversationRow {
   last_activity: number;
   created_at: number;
   archived: number; // 0|1
+  permission_mode: PermissionMode;
 }
 
 export interface MessageRow {
@@ -42,7 +54,7 @@ export interface PermissionRequestRow {
   resolved_at: number | null;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export function openDb(path: string): Database {
   const db = new Database(path, { create: true });
@@ -101,6 +113,20 @@ function migrate(db: Database): void {
         );
         CREATE INDEX idx_perm_requests_conversation
           ON permission_requests (conversation_id, created_at);
+      `);
+    })();
+  }
+
+  if (current < 2) {
+    // v2: per-conversation permission_mode. existing rows default to the
+    // safe-by-default 'default' (canUseTool relay still runs) — clients
+    // that want bypass opt in explicitly at create time.
+    db.transaction(() => {
+      db.exec(`
+        ALTER TABLE conversations
+          ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'default'
+            CHECK (permission_mode IN
+              ('default','acceptEdits','plan','bypassPermissions'));
       `);
     })();
   }

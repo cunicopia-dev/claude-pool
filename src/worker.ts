@@ -192,8 +192,20 @@ export const sdkWorker: WorkerFn = async (ctx) => {
       } satisfies PermissionResult;
     };
 
+    // Permission gate: when the conversation opted into 'bypassPermissions'
+    // (e.g. trusted local UIs that don't want a per-tool allow/deny gate)
+    // we skip the canUseTool relay entirely and tell the SDK to bypass.
+    // The SDK requires allowDangerouslySkipPermissions:true to honor that
+    // mode — that's the explicit acknowledgement that the gate is gone.
+    // For every other mode the relay path runs as before.
+    const bypassPermissions = conv.permission_mode === "bypassPermissions";
     const sdkOpts: Options = {
-      canUseTool,
+      ...(bypassPermissions
+        ? {
+            permissionMode: "bypassPermissions" as const,
+            allowDangerouslySkipPermissions: true,
+          }
+        : { canUseTool }),
       includePartialMessages: true,
       ...(CLAUDE_BINARY ? { pathToClaudeCodeExecutable: CLAUDE_BINARY } : {}),
       ...(conv.system_prompt ? { systemPrompt: conv.system_prompt } : {}),
@@ -256,21 +268,34 @@ export const sdkWorker: WorkerFn = async (ctx) => {
             });
             persistAssistant();
           }
-          // tool_use start: record on the assistant row
+          // tool_use start: record on the assistant row + broadcast a
+          // live event so UIs can render the pill the moment the tool
+          // is invoked, not on turn-end.
           if (
             inner.type === "content_block_start"
             && inner.content_block?.type === "tool_use"
             && typeof inner.content_block.id === "string"
             && typeof inner.content_block.name === "string"
           ) {
+            const toolId = inner.content_block.id;
+            const toolName = inner.content_block.name;
+            const toolInput = inner.content_block.input ?? {};
             toolCalls.push({
-              id: inner.content_block.id,
-              name: inner.content_block.name,
-              input: inner.content_block.input ?? {},
+              id: toolId,
+              name: toolName,
+              input: toolInput,
               status: "running",
             });
             ensureAssistantRow();
             persistAssistant();
+            ctx.emit({
+              type: "tool_use",
+              conversation_id: ctx.conversation_id,
+              id: toolId,
+              name: toolName,
+              input: toolInput,
+              parent_tool_use_id: parentId,
+            });
           }
         }
 
@@ -290,13 +315,32 @@ export const sdkWorker: WorkerFn = async (ctx) => {
             if (b?.type === "tool_use" && typeof b.id === "string") {
               const existing = toolCalls.find((t) => t.id === b.id);
               if (existing) {
-                if (b.input != null) existing.input = b.input;
+                // Final assistant block carries the COMPLETE input —
+                // patch the in-place pill so expanded views show the
+                // real args (the start event may have had {}).
+                if (b.input != null) {
+                  existing.input = b.input;
+                  ctx.emit({
+                    type: "tool_use_update",
+                    conversation_id: ctx.conversation_id,
+                    id: b.id,
+                    input: b.input,
+                  });
+                }
               } else {
                 toolCalls.push({
                   id: b.id,
                   name: b.name ?? "unknown",
                   input: b.input ?? {},
                   status: "running",
+                });
+                ctx.emit({
+                  type: "tool_use",
+                  conversation_id: ctx.conversation_id,
+                  id: b.id,
+                  name: b.name ?? "unknown",
+                  input: b.input ?? {},
+                  parent_tool_use_id: parentId,
                 });
               }
               ensureAssistantRow();
@@ -324,6 +368,13 @@ export const sdkWorker: WorkerFn = async (ctx) => {
                   : "";
                 tc.result = text.slice(0, 4000);
                 persistAssistant();
+                ctx.emit({
+                  type: "tool_result",
+                  conversation_id: ctx.conversation_id,
+                  tool_use_id: b.tool_use_id,
+                  is_error: !!b.is_error,
+                  content: tc.result,
+                });
               }
             }
           }

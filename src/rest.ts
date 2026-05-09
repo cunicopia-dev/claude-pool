@@ -52,12 +52,24 @@ export async function handleRest(
     if (obj.system_prompt !== undefined && typeof obj.system_prompt !== "string") {
       return badRequest("system_prompt must be a string");
     }
+    const VALID_PM = ["default", "acceptEdits", "plan", "bypassPermissions"] as const;
+    if (
+      obj.permission_mode !== undefined &&
+      !VALID_PM.includes(obj.permission_mode as (typeof VALID_PM)[number])
+    ) {
+      return badRequest(
+        `permission_mode must be one of ${VALID_PM.join(", ")}`,
+      );
+    }
     const conv = registry.createConversation({
       model: obj.model,
       title: typeof obj.title === "string" ? obj.title : undefined,
       system_prompt:
         typeof obj.system_prompt === "string" ? obj.system_prompt : undefined,
       mcp_servers: obj.mcp_servers,
+      permission_mode: obj.permission_mode as
+        | (typeof VALID_PM)[number]
+        | undefined,
     });
     return json(serializeConversation(conv), 201);
   }
@@ -141,6 +153,7 @@ export function serializeConversation(row: ConversationRow): {
   last_activity: number;
   created_at: number;
   archived: boolean;
+  permission_mode: ConversationRow["permission_mode"];
 } {
   return {
     id: row.id,
@@ -153,6 +166,7 @@ export function serializeConversation(row: ConversationRow): {
     last_activity: row.last_activity,
     created_at: row.created_at,
     archived: row.archived === 1,
+    permission_mode: row.permission_mode,
   };
 }
 

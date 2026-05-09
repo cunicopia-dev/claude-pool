@@ -1,8 +1,10 @@
 // protocol.ts — the entire wire surface for claude-pool v2
 //
-// six message types total. inbound (client → pool): submit, subscribe,
-// permission_response. outbound (pool → client): status, delta,
-// permission_request. nothing else crosses the websocket.
+// inbound (client → pool): submit, subscribe, permission_response.
+// outbound (pool → client): status, delta, permission_request,
+// tool_use, tool_result. tool_use/tool_result let UIs render the
+// agent's tool-call timeline live; the pool also persists a snapshot
+// on the assistant row so reloads can render historical timelines.
 
 import type { ConversationState } from "./db";
 
@@ -52,10 +54,48 @@ export interface PermissionRequestMessage {
   input: unknown;
 }
 
+/** Emitted when the SDK declares a new tool_use block. `input` may be
+ * empty {} at start (the SDK streams input separately) and gets
+ * superseded by a `tool_use_update` once the full input lands on the
+ * final assistant message. parent_tool_use_id is set for subagent
+ * tool calls (e.g. Task spawning further tool use). */
+export interface ToolUseMessage {
+  type: "tool_use";
+  conversation_id: string;
+  id: string;
+  name: string;
+  input: unknown;
+  parent_tool_use_id: string | null;
+}
+
+/** Emitted after `tool_use` when the SDK reports the complete input on
+ * the final assistant message. UIs should patch the matching tool_use
+ * pill in place rather than treating this as a new call. */
+export interface ToolUseUpdateMessage {
+  type: "tool_use_update";
+  conversation_id: string;
+  id: string;
+  input: unknown;
+}
+
+/** Emitted when a tool returns. `is_error: true` means the tool itself
+ * errored (or the canUseTool relay denied it). `content` is the tool's
+ * output already flattened to a string. */
+export interface ToolResultMessage {
+  type: "tool_result";
+  conversation_id: string;
+  tool_use_id: string;
+  is_error: boolean;
+  content: string;
+}
+
 export type OutboundMessage =
   | StatusMessage
   | DeltaMessage
-  | PermissionRequestMessage;
+  | PermissionRequestMessage
+  | ToolUseMessage
+  | ToolUseUpdateMessage
+  | ToolResultMessage;
 
 // ── parsing ────────────────────────────────────────────────────────────────
 
