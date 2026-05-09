@@ -2,17 +2,30 @@
 // cli.ts — claude-pool v2 entry point
 
 import { loadConfig } from "./config";
+import { openDb } from "./db";
+import { startServer } from "./server";
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  // Server wiring lands in a later commit; this stub keeps `bun run start`
-  // bootable while v1 is gutted and v2 is being built up.
+  const db = openDb(config.dbPath);
+  const handle = startServer({
+    db,
+    port: config.port,
+    logLevel: config.logLevel,
+  });
+
   console.log(
-    `claude-pool v2 (skeleton) | port ${config.port} | db ${config.dbPath} | log ${config.logLevel}`,
+    `claude-pool v2 | port ${handle.port} | db ${config.dbPath} | log ${config.logLevel}`,
   );
-  console.log(
-    "server not wired yet — see README; will boot websocket + rest in next commit",
-  );
+
+  const shutdown = async () => {
+    console.log("shutting down…");
+    await handle.stop();
+    db.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
 main().catch((err) => {
