@@ -142,6 +142,102 @@ export async function handleRest(
     }
   }
 
+  // ── usage logging + read ────────────────────────────────────────────────
+  //
+  // External callers (c4 voice, junior CLI scrapers) POST one usage row
+  // per SDK `result` event they observe. The chat path writes directly
+  // through registry.recordTurnUsage in the worker — these routes are
+  // for surfaces that don't have in-process registry access.
+
+  if (url.pathname === "/api/usage" && req.method === "POST") {
+    const body = await readJson(req);
+    if (!body || typeof body !== "object") {
+      return badRequest("body must be a JSON object");
+    }
+    const obj = body as Record<string, unknown>;
+    if (typeof obj.source !== "string" || obj.source.length === 0) {
+      return badRequest("source is required");
+    }
+    if (typeof obj.result_subtype !== "string" || obj.result_subtype.length === 0) {
+      return badRequest("result_subtype is required");
+    }
+    const numOr0 = (v: unknown): number =>
+      typeof v === "number" && Number.isFinite(v) ? v : 0;
+    const numOrNull = (v: unknown): number | null =>
+      typeof v === "number" && Number.isFinite(v) ? v : null;
+    const strOrNull = (v: unknown): string | null =>
+      typeof v === "string" && v.length > 0 ? v : null;
+
+    const row = registry.recordTurnUsage({
+      conversation_id: strOrNull(obj.conversation_id),
+      message_id: strOrNull(obj.message_id),
+      source: obj.source,
+      session_id: strOrNull(obj.session_id),
+      model: strOrNull(obj.model),
+      result_subtype: obj.result_subtype,
+      input_tokens: numOr0(obj.input_tokens),
+      output_tokens: numOr0(obj.output_tokens),
+      cache_creation_input_tokens: numOr0(obj.cache_creation_input_tokens),
+      cache_read_input_tokens: numOr0(obj.cache_read_input_tokens),
+      total_cost_usd: numOr0(obj.total_cost_usd),
+      duration_ms: numOrNull(obj.duration_ms),
+      duration_api_ms: numOrNull(obj.duration_api_ms),
+      num_turns: numOrNull(obj.num_turns),
+      model_usage: obj.model_usage,
+      raw_usage: obj.raw_usage,
+    });
+    return json({ id: row.id, created_at: row.created_at }, 201);
+  }
+
+  if (url.pathname === "/api/usage/summary" && req.method === "GET") {
+    const sinceRaw = url.searchParams.get("since");
+    const since = sinceRaw ? Number.parseInt(sinceRaw, 10) : 0;
+    const source = url.searchParams.get("source") ?? undefined;
+    const summary = registry.turnUsageSummary({
+      since: Number.isFinite(since) ? since : 0,
+      source,
+    });
+    return json(summary);
+  }
+
+  if (url.pathname === "/api/usage/recent" && req.method === "GET") {
+    const limitRaw = url.searchParams.get("limit");
+    const limit = parsePositiveInt(limitRaw, 200);
+    return json({ rows: registry.recentTurnUsage(limit) });
+  }
+
+  // ── rate-limit snapshot ────────────────────────────────────────────────
+
+  if (url.pathname === "/api/rate-limits" && req.method === "POST") {
+    const body = await readJson(req);
+    if (!body || typeof body !== "object") {
+      return badRequest("body must be a JSON object");
+    }
+    const obj = body as Record<string, unknown>;
+    if (typeof obj.rate_limit_type !== "string" || obj.rate_limit_type.length === 0) {
+      return badRequest("rate_limit_type is required");
+    }
+    if (typeof obj.status !== "string" || obj.status.length === 0) {
+      return badRequest("status is required");
+    }
+    const numOrNull = (v: unknown): number | null =>
+      typeof v === "number" && Number.isFinite(v) ? v : null;
+    const row = registry.upsertRateLimit({
+      rate_limit_type: obj.rate_limit_type,
+      status: obj.status,
+      utilization: numOrNull(obj.utilization),
+      resets_at: numOrNull(obj.resets_at),
+      is_using_overage: !!obj.is_using_overage,
+      surpassed_threshold: numOrNull(obj.surpassed_threshold),
+      raw: obj.raw,
+    });
+    return json({ ok: true, updated_at: row.updated_at }, 200);
+  }
+
+  if (url.pathname === "/api/rate-limits" && req.method === "GET") {
+    return json({ rows: registry.listRateLimitStates() });
+  }
+
   return notFound();
 }
 

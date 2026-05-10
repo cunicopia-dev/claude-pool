@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { openDb } from "../src/db";
-import type { OutboundMessage } from "../src/protocol";
+import { parseInbound, type OutboundMessage } from "../src/protocol";
 import { Registry } from "../src/registry";
 import { startServer, type ServerHandle } from "../src/server";
 
@@ -129,6 +129,33 @@ describe("v2 protocol", () => {
     // conversation should be back to idle in the registry too
     const conv2 = registry.getConversation(conv.id);
     expect(conv2?.state).toBe("idle");
+  });
+
+  it("parses interrupt messages; rejects malformed ones", () => {
+    expect(parseInbound(JSON.stringify({ type: "interrupt", conversation_id: "abc" })))
+      .toEqual({ type: "interrupt", conversation_id: "abc" });
+    expect(parseInbound(JSON.stringify({ type: "interrupt" }))).toBeNull();
+    expect(parseInbound(JSON.stringify({ type: "interrupt", conversation_id: 42 }))).toBeNull();
+  });
+
+  it("interrupt for an unknown / not-in-flight conversation is a silent no-op", async () => {
+    const url = `ws://127.0.0.1:${handle.port}/ws`;
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(url);
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ type: "interrupt", conversation_id: "no-such-conv" }));
+        // No reply is expected — give the server a tick, then close cleanly.
+        setTimeout(() => { ws.close(); resolve(); }, 100);
+      });
+      ws.addEventListener("error", reject);
+    });
+    // Daemon is still healthy: a regular submit still completes.
+    const conv = registry.createConversation({ model: "stub" });
+    const { events } = await runProtocol(conv.id, [
+      { type: "subscribe", conversation_ids: [conv.id] },
+      { type: "submit", conversation_id: conv.id, content: "after-interrupt" },
+    ]);
+    expect(events.some((e) => e.type === "status" && e.state === "idle")).toBe(true);
   });
 
   it("submit for unknown conversation is dropped without crashing the daemon", async () => {

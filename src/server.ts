@@ -15,6 +15,7 @@ import type { Database } from "bun:sqlite";
 import type { LogLevel } from "./config";
 import type { ConversationState } from "./db";
 import type {
+  InterruptMessage,
   OutboundMessage,
   PermissionResponseMessage,
   SubmitMessage,
@@ -129,6 +130,11 @@ export function startServer(opts: ServerOptions): ServerHandle {
   const subscribers = new Map<string, Set<ServerWebSocket<SocketData>>>();
   // request_id → pending permission resolver
   const pending = new Map<string, PendingPermission>();
+  // conversation_id → AbortController for the in-flight worker on that
+  // conversation. Used by the `interrupt` inbound message to stop a
+  // single turn without taking down the whole daemon. Entry is created
+  // on submit, deleted in the worker's finally.
+  const turnAborts = new Map<string, AbortController>();
 
   const worker: WorkerFn = opts.worker ?? echoWorker;
 
@@ -239,6 +245,20 @@ export function startServer(opts: ServerOptions): ServerHandle {
       content: msg.content,
     });
 
+    // Per-turn AbortController. Composed with the daemon-wide signal so
+    // EITHER a daemon shutdown OR a per-conversation `interrupt` message
+    // ends this worker. Stored in `turnAborts` so handleInterrupt can
+    // find it; removed in the finally below so a subsequent submit gets
+    // a fresh one.
+    const turnAbort = new AbortController();
+    if (turnAborts.has(msg.conversation_id)) {
+      // Stale entry from a prior turn that didn't clean up — should never
+      // happen, but if it does, abort the orphan before clobbering it.
+      try { turnAborts.get(msg.conversation_id)?.abort(); } catch {}
+    }
+    turnAborts.set(msg.conversation_id, turnAbort);
+    const composedSignal = AbortSignal.any([abortController.signal, turnAbort.signal]);
+
     try {
       await worker({
         registry,
@@ -247,7 +267,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
         emit: (out) => broadcast(msg.conversation_id, out),
         setState: (state) => setConversationState(msg.conversation_id, state),
         semaphore,
-        abortSignal: abortController.signal,
+        abortSignal: composedSignal,
         awaitPermission,
         log,
       });
@@ -259,9 +279,36 @@ export function startServer(opts: ServerOptions): ServerHandle {
       } catch (e2) {
         log("error", "post-error idle set failed:", e2);
       }
+    } finally {
+      // Only clear if this is still our entry — defensive against the
+      // theoretical case of a stale-entry replacement above.
+      if (turnAborts.get(msg.conversation_id) === turnAbort) {
+        turnAborts.delete(msg.conversation_id);
+      }
     }
     // unused param hint
     void ws;
+  }
+
+  function handleInterrupt(
+    _ws: ServerWebSocket<SocketData>,
+    msg: InterruptMessage,
+  ): void {
+    const ac = turnAborts.get(msg.conversation_id);
+    if (!ac) {
+      log(
+        "debug",
+        `interrupt for ${msg.conversation_id}: no in-flight turn (no-op)`,
+      );
+      return;
+    }
+    log("info", `interrupt → ${msg.conversation_id}`);
+    try { ac.abort(); } catch (e) {
+      log("warn", `interrupt abort threw for ${msg.conversation_id}:`, e);
+    }
+    // Don't delete the entry here — the worker's finally above clears
+    // it. Premature delete would let a same-tick duplicate submit fire
+    // a second worker before the first one drained.
   }
 
   function handleSubscribe(
@@ -349,6 +396,9 @@ export function startServer(opts: ServerOptions): ServerHandle {
             return;
           case "permission_response":
             handlePermissionResponse(ws, msg);
+            return;
+          case "interrupt":
+            handleInterrupt(ws, msg);
             return;
         }
       },

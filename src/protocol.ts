@@ -27,10 +27,22 @@ export interface PermissionResponseMessage {
   decision: "allow" | "deny";
 }
 
+/** Ask the pool to abort an in-flight turn for a conversation. The
+ * worker's SDK iterator is interrupted (best-effort — the SDK's own
+ * `.interrupt()` is called if exposed), the assistant row is finalized
+ * from whatever text/tool-calls accumulated up to that point, and the
+ * conversation transitions back to `idle`. No-op when the conversation
+ * isn't currently streaming. */
+export interface InterruptMessage {
+  type: "interrupt";
+  conversation_id: string;
+}
+
 export type InboundMessage =
   | SubmitMessage
   | SubscribeMessage
-  | PermissionResponseMessage;
+  | PermissionResponseMessage
+  | InterruptMessage;
 
 // ── outbound ───────────────────────────────────────────────────────────────
 
@@ -146,6 +158,12 @@ export function parseInbound(raw: string): InboundMessage | null {
         type: "permission_response",
         request_id: obj.request_id,
         decision: obj.decision,
+      };
+    case "interrupt":
+      if (typeof obj.conversation_id !== "string") return null;
+      return {
+        type: "interrupt",
+        conversation_id: obj.conversation_id,
       };
     default:
       return null;

@@ -54,7 +54,57 @@ export interface PermissionRequestRow {
   resolved_at: number | null;
 }
 
-const SCHEMA_VERSION = 2;
+/** Rate-limit "buckets" reported by the SDK on rate_limit_event. The set
+ * of values is documented in @anthropic-ai/claude-agent-sdk's
+ * SDKRateLimitInfo.rateLimitType — we mirror it here as the primary key
+ * of rate_limit_state so the latest snapshot per bucket is one row. */
+export type RateLimitType =
+  | "five_hour"
+  | "seven_day"
+  | "seven_day_opus"
+  | "seven_day_sonnet"
+  | "overage";
+
+export type RateLimitStatus = "allowed" | "allowed_warning" | "rejected";
+
+/** Source of a turn_usage row. Distinguishes the chat path (sdkWorker)
+ * from out-of-process loggers (c4 voice, junior CLI scrapers, etc.) so
+ * dashboards can attribute spend by surface. */
+export type UsageSource = "pool" | "voice" | "external";
+
+export interface TurnUsageRow {
+  id: number;
+  conversation_id: string | null;
+  message_id: string | null;
+  source: UsageSource | string;
+  session_id: string | null;
+  model: string | null;
+  result_subtype: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  total_cost_usd: number;
+  duration_ms: number | null;
+  duration_api_ms: number | null;
+  num_turns: number | null;
+  model_usage: string | null; // JSON: Record<model, ModelUsage>
+  raw_usage: string | null;   // JSON: full usage object (forward-compat)
+  created_at: number;
+}
+
+export interface RateLimitStateRow {
+  rate_limit_type: RateLimitType | string;
+  status: RateLimitStatus | string;
+  utilization: number | null;
+  resets_at: number | null;
+  is_using_overage: number; // 0|1
+  surpassed_threshold: number | null;
+  raw: string | null; // full SDKRateLimitInfo JSON
+  updated_at: number;
+}
+
+const SCHEMA_VERSION = 3;
 
 export function openDb(path: string): Database {
   const db = new Database(path, { create: true });
@@ -127,6 +177,60 @@ function migrate(db: Database): void {
           ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'default'
             CHECK (permission_mode IN
               ('default','acceptEdits','plan','bypassPermissions'));
+      `);
+    })();
+  }
+
+  if (current < 3) {
+    // v3: usage capture + rate-limit snapshot.
+    //
+    // `turn_usage` is one row per SDK `result` event — input/output
+    // tokens, cache hit/creation tokens, and the cost the SDK computes
+    // for us in `total_cost_usd`. We also stash the per-model breakdown
+    // and the raw usage JSON so downstream queries can reach into beta
+    // fields (server_tool_use, etc) without another migration.
+    //
+    // `rate_limit_state` is a *snapshot* table — one row per rate-limit
+    // bucket the SDK emits via `rate_limit_event`. Upserts replace the
+    // previous snapshot so a `SELECT * FROM rate_limit_state` is the
+    // current `/usage` picture without history bloat.
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE turn_usage (
+          id                              INTEGER PRIMARY KEY AUTOINCREMENT,
+          conversation_id                 TEXT,
+          message_id                      TEXT,
+          source                          TEXT NOT NULL,
+          session_id                      TEXT,
+          model                           TEXT,
+          result_subtype                  TEXT NOT NULL,
+          input_tokens                    INTEGER NOT NULL DEFAULT 0,
+          output_tokens                   INTEGER NOT NULL DEFAULT 0,
+          cache_creation_input_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_read_input_tokens         INTEGER NOT NULL DEFAULT 0,
+          total_cost_usd                  REAL    NOT NULL DEFAULT 0,
+          duration_ms                     INTEGER,
+          duration_api_ms                 INTEGER,
+          num_turns                       INTEGER,
+          model_usage                     TEXT,
+          raw_usage                       TEXT,
+          created_at                      INTEGER NOT NULL
+        );
+        CREATE INDEX idx_turn_usage_created ON turn_usage(created_at DESC);
+        CREATE INDEX idx_turn_usage_conv    ON turn_usage(conversation_id, created_at DESC);
+        CREATE INDEX idx_turn_usage_source  ON turn_usage(source, created_at DESC);
+
+        CREATE TABLE rate_limit_state (
+          rate_limit_type      TEXT PRIMARY KEY,
+          status               TEXT NOT NULL,
+          utilization          REAL,
+          resets_at            INTEGER,
+          is_using_overage     INTEGER NOT NULL DEFAULT 0
+                               CHECK (is_using_overage IN (0,1)),
+          surpassed_threshold  REAL,
+          raw                  TEXT,
+          updated_at           INTEGER NOT NULL
+        );
       `);
     })();
   }

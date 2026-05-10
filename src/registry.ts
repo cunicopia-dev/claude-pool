@@ -9,6 +9,9 @@ import {
   type PermissionMode,
   type PermissionRequestRow,
   type PermissionRequestState,
+  type RateLimitStateRow,
+  type TurnUsageRow,
+  type UsageSource,
 } from "./db";
 import { shortId } from "./ids";
 
@@ -34,6 +37,49 @@ export interface CreatePermissionRequestInput {
   conversation_id: string;
   tool: string;
   input: unknown;
+}
+
+/**
+ * One turn of LLM usage as captured from an SDK `result` event. All
+ * token/cost fields come from the SDK directly — we don't compute them.
+ *
+ * `conversation_id` and `message_id` are nullable for sources that
+ * aren't a chat conversation (e.g. one-shot voice turns).
+ */
+export interface RecordTurnUsageInput {
+  conversation_id?: string | null;
+  message_id?: string | null;
+  source: UsageSource | string;
+  session_id?: string | null;
+  model?: string | null;
+  result_subtype: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  total_cost_usd: number;
+  duration_ms?: number | null;
+  duration_api_ms?: number | null;
+  num_turns?: number | null;
+  /** Per-model breakdown (Record<modelName, ModelUsage>) verbatim from
+   * the SDK result event. Stored as JSON for downstream drill-down. */
+  model_usage?: unknown;
+  /** Full SDK `usage` object verbatim, JSON-serialized. Forward-compat
+   * for fields we don't break out into columns yet. */
+  raw_usage?: unknown;
+}
+
+/** Snapshot of one rate-limit bucket from the SDK's `rate_limit_event`.
+ * Upserts replace the previous row for that bucket. */
+export interface UpsertRateLimitInput {
+  rate_limit_type: string;
+  status: string;
+  utilization?: number | null;
+  resets_at?: number | null;
+  is_using_overage?: boolean;
+  surpassed_threshold?: number | null;
+  /** Full SDKRateLimitInfo object verbatim, JSON-serialized. */
+  raw?: unknown;
 }
 
 export class Registry {
@@ -314,5 +360,182 @@ export class Registry {
       )
       .get(id);
     return row ?? null;
+  }
+
+  // ── usage capture ──────────────────────────────────────────────────────
+  //
+  // The SDK's `result` event hands us tokens, cache hits/creations, and a
+  // pre-computed `total_cost_usd`. We persist one row per turn from
+  // every surface (chat path in worker.ts, voice in c4, anything else
+  // that POSTs to /api/usage). Aggregation lives downstream.
+
+  recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRow {
+    const now = Date.now();
+    const modelUsage = input.model_usage === undefined || input.model_usage === null
+      ? null
+      : JSON.stringify(input.model_usage);
+    const rawUsage = input.raw_usage === undefined || input.raw_usage === null
+      ? null
+      : JSON.stringify(input.raw_usage);
+
+    const res = this.db.run(
+      `INSERT INTO turn_usage
+         (conversation_id, message_id, source, session_id, model,
+          result_subtype, input_tokens, output_tokens,
+          cache_creation_input_tokens, cache_read_input_tokens,
+          total_cost_usd, duration_ms, duration_api_ms, num_turns,
+          model_usage, raw_usage, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.conversation_id ?? null,
+        input.message_id ?? null,
+        input.source,
+        input.session_id ?? null,
+        input.model ?? null,
+        input.result_subtype,
+        input.input_tokens | 0,
+        input.output_tokens | 0,
+        input.cache_creation_input_tokens | 0,
+        input.cache_read_input_tokens | 0,
+        Number(input.total_cost_usd) || 0,
+        input.duration_ms ?? null,
+        input.duration_api_ms ?? null,
+        input.num_turns ?? null,
+        modelUsage,
+        rawUsage,
+        now,
+      ],
+    );
+
+    return {
+      id: Number(res.lastInsertRowid),
+      conversation_id: input.conversation_id ?? null,
+      message_id: input.message_id ?? null,
+      source: input.source,
+      session_id: input.session_id ?? null,
+      model: input.model ?? null,
+      result_subtype: input.result_subtype,
+      input_tokens: input.input_tokens | 0,
+      output_tokens: input.output_tokens | 0,
+      cache_creation_input_tokens: input.cache_creation_input_tokens | 0,
+      cache_read_input_tokens: input.cache_read_input_tokens | 0,
+      total_cost_usd: Number(input.total_cost_usd) || 0,
+      duration_ms: input.duration_ms ?? null,
+      duration_api_ms: input.duration_api_ms ?? null,
+      num_turns: input.num_turns ?? null,
+      model_usage: modelUsage,
+      raw_usage: rawUsage,
+      created_at: now,
+    };
+  }
+
+  /** Most recent N usage rows, newest first. Cheap O(log n) lookup via
+   * idx_turn_usage_created. Used by aggregation/UI consumers; row-level
+   * sums are left to SQL on the consumer side. */
+  recentTurnUsage(limit = 200): TurnUsageRow[] {
+    const n = Math.max(1, Math.min(limit, 5000));
+    return this.db
+      .query<TurnUsageRow, [number]>(
+        `SELECT * FROM turn_usage ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(n);
+  }
+
+  /** Aggregate sums across a sliding window. `since` is an epoch ms. */
+  turnUsageSummary(opts: { since?: number; source?: string } = {}): {
+    rows: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_creation_input_tokens: number;
+    cache_read_input_tokens: number;
+    total_cost_usd: number;
+  } {
+    const since = opts.since ?? 0;
+    const where: string[] = ["created_at >= ?"];
+    const args: (number | string)[] = [since];
+    if (opts.source) {
+      where.push("source = ?");
+      args.push(opts.source);
+    }
+    const sql = `
+      SELECT
+        COUNT(*)                                  AS rows,
+        COALESCE(SUM(input_tokens), 0)            AS input_tokens,
+        COALESCE(SUM(output_tokens), 0)           AS output_tokens,
+        COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
+        COALESCE(SUM(cache_read_input_tokens), 0)     AS cache_read_input_tokens,
+        COALESCE(SUM(total_cost_usd), 0)          AS total_cost_usd
+      FROM turn_usage
+      WHERE ${where.join(" AND ")}
+    `;
+    const row = this.db.query(sql).get(...args) as {
+      rows: number;
+      input_tokens: number;
+      output_tokens: number;
+      cache_creation_input_tokens: number;
+      cache_read_input_tokens: number;
+      total_cost_usd: number;
+    } | null;
+    return row ?? {
+      rows: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      total_cost_usd: 0,
+    };
+  }
+
+  // ── rate-limit snapshot ────────────────────────────────────────────────
+
+  upsertRateLimit(input: UpsertRateLimitInput): RateLimitStateRow {
+    const now = Date.now();
+    const raw = input.raw === undefined || input.raw === null
+      ? null
+      : JSON.stringify(input.raw);
+
+    this.db.run(
+      `INSERT INTO rate_limit_state
+         (rate_limit_type, status, utilization, resets_at,
+          is_using_overage, surpassed_threshold, raw, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(rate_limit_type) DO UPDATE SET
+         status              = excluded.status,
+         utilization         = excluded.utilization,
+         resets_at           = excluded.resets_at,
+         is_using_overage    = excluded.is_using_overage,
+         surpassed_threshold = excluded.surpassed_threshold,
+         raw                 = excluded.raw,
+         updated_at          = excluded.updated_at`,
+      [
+        input.rate_limit_type,
+        input.status,
+        input.utilization ?? null,
+        input.resets_at ?? null,
+        input.is_using_overage ? 1 : 0,
+        input.surpassed_threshold ?? null,
+        raw,
+        now,
+      ],
+    );
+
+    return {
+      rate_limit_type: input.rate_limit_type,
+      status: input.status,
+      utilization: input.utilization ?? null,
+      resets_at: input.resets_at ?? null,
+      is_using_overage: input.is_using_overage ? 1 : 0,
+      surpassed_threshold: input.surpassed_threshold ?? null,
+      raw,
+      updated_at: now,
+    };
+  }
+
+  listRateLimitStates(): RateLimitStateRow[] {
+    return this.db
+      .query<RateLimitStateRow, []>(
+        `SELECT * FROM rate_limit_state ORDER BY rate_limit_type ASC`,
+      )
+      .all();
   }
 }

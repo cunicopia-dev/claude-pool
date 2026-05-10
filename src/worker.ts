@@ -234,11 +234,35 @@ export const sdkWorker: WorkerFn = async (ctx) => {
 
     try {
       for await (const m of iter as AsyncIterable<unknown>) {
-        const ev = m as { type?: string; subtype?: string;
-          session_id?: string; event?: { type?: string; delta?: { type?: string; text?: string }; content_block?: { type?: string; id?: string; name?: string; input?: unknown } };
+        const ev = m as {
+          type?: string;
+          subtype?: string;
+          session_id?: string;
+          event?: { type?: string; delta?: { type?: string; text?: string }; content_block?: { type?: string; id?: string; name?: string; input?: unknown } };
           message?: { content?: unknown };
           parent_tool_use_id?: string | null;
           result?: unknown;
+          // result-event fields (SDKResultSuccess / SDKResultError)
+          usage?: {
+            input_tokens?: number;
+            output_tokens?: number;
+            cache_creation_input_tokens?: number;
+            cache_read_input_tokens?: number;
+          } & Record<string, unknown>;
+          modelUsage?: Record<string, { costUSD?: number } & Record<string, unknown>>;
+          total_cost_usd?: number;
+          duration_ms?: number;
+          duration_api_ms?: number;
+          num_turns?: number;
+          // rate_limit_event fields (SDKRateLimitEvent)
+          rate_limit_info?: {
+            status?: string;
+            resetsAt?: number;
+            rateLimitType?: string;
+            utilization?: number;
+            isUsingOverage?: boolean;
+            surpassedThreshold?: number;
+          } & Record<string, unknown>;
         };
 
         // session_id: captured on the system/init for new sessions, also
@@ -271,6 +295,16 @@ export const sdkWorker: WorkerFn = async (ctx) => {
           // tool_use start: record on the assistant row + broadcast a
           // live event so UIs can render the pill the moment the tool
           // is invoked, not on turn-end.
+          //
+          // For ROOT tool calls we also weave a `<!--tool:id=X-->` marker
+          // into the assistant's persisted content at the position the
+          // tool fired. That lets chat surfaces render the natural turn
+          // flow on reload (text → tool → text → tool) instead of
+          // grouping all pills above the prose. Subagent calls (with a
+          // parent_tool_use_id) are children of their parent's pill —
+          // they don't get their own top-level marker, just the entry in
+          // tool_calls[] which the UI surfaces inside the parent's
+          // expanded view.
           if (
             inner.type === "content_block_start"
             && inner.content_block?.type === "tool_use"
@@ -287,6 +321,13 @@ export const sdkWorker: WorkerFn = async (ctx) => {
               status: "running",
             });
             ensureAssistantRow();
+            if (!parentId) {
+              // Safe charset only — the tool id comes from the SDK so it's
+              // already well-formed, but we constrain anyway in case a
+              // future block type gets wired through here.
+              const safeId = toolId.replace(/[^a-zA-Z0-9_:\-]/g, "");
+              assistantContent += `<!--tool:id=${safeId}-->`;
+            }
             persistAssistant();
             ctx.emit({
               type: "tool_use",
@@ -334,6 +375,15 @@ export const sdkWorker: WorkerFn = async (ctx) => {
                   input: b.input ?? {},
                   status: "running",
                 });
+                // Same marker-weave as the content_block_start branch —
+                // this fallback fires for tools we didn't see start
+                // (rare, but happens when the SDK collapses to the final
+                // assistant block without intermediate stream events).
+                ensureAssistantRow();
+                if (!parentId) {
+                  const safeId = b.id.replace(/[^a-zA-Z0-9_:\-]/g, "");
+                  assistantContent += `<!--tool:id=${safeId}-->`;
+                }
                 ctx.emit({
                   type: "tool_use",
                   conversation_id: ctx.conversation_id,
@@ -390,6 +440,74 @@ export const sdkWorker: WorkerFn = async (ctx) => {
             text: ev.result,
           });
           persistAssistant();
+        }
+
+        // ── usage capture (any result subtype: success or error) ────────
+        // The SDK hands us tokens, cache hits/creations, and a precomputed
+        // total_cost_usd. We persist verbatim — aggregation happens in
+        // SQL on read. Errors still carry usage (the model billed before
+        // the turn ran out of budget/turns), so we record them too.
+        if (ev.type === "result" && typeof ev.subtype === "string" && ev.usage) {
+          // pick a representative model name from modelUsage when present
+          // (turns can span models; downstream can drill into model_usage)
+          let modelName: string | null = null;
+          if (ev.modelUsage && typeof ev.modelUsage === "object") {
+            const keys = Object.keys(ev.modelUsage);
+            if (keys.length > 0) modelName = keys[0]!;
+          }
+          if (!modelName && conv.model) modelName = conv.model;
+
+          try {
+            ctx.registry.recordTurnUsage({
+              conversation_id: ctx.conversation_id,
+              message_id: assistantRowId,
+              source: "pool",
+              session_id: newSessionId ?? conv.sdk_session_id ?? null,
+              model: modelName,
+              result_subtype: ev.subtype,
+              input_tokens: Number(ev.usage.input_tokens ?? 0) | 0,
+              output_tokens: Number(ev.usage.output_tokens ?? 0) | 0,
+              cache_creation_input_tokens:
+                Number(ev.usage.cache_creation_input_tokens ?? 0) | 0,
+              cache_read_input_tokens:
+                Number(ev.usage.cache_read_input_tokens ?? 0) | 0,
+              total_cost_usd: Number(ev.total_cost_usd ?? 0) || 0,
+              duration_ms: ev.duration_ms ?? null,
+              duration_api_ms: ev.duration_api_ms ?? null,
+              num_turns: ev.num_turns ?? null,
+              model_usage: ev.modelUsage ?? null,
+              raw_usage: ev.usage,
+            });
+          } catch (e) {
+            // Never let usage logging break a turn. Surface to logs only.
+            ctx.log("warn", "recordTurnUsage failed:",
+              e instanceof Error ? e.message : String(e));
+          }
+        }
+
+        // ── rate-limit snapshot ────────────────────────────────────────
+        // Emitted whenever the SDK observes a rate-limit-info change.
+        // Each event covers one bucket (five_hour, seven_day, etc); we
+        // upsert by bucket so the table is always the latest /usage view.
+        if (ev.type === "rate_limit_event" && ev.rate_limit_info) {
+          const info = ev.rate_limit_info;
+          if (typeof info.rateLimitType === "string" && typeof info.status === "string") {
+            try {
+              ctx.registry.upsertRateLimit({
+                rate_limit_type: info.rateLimitType,
+                status: info.status,
+                utilization: typeof info.utilization === "number" ? info.utilization : null,
+                resets_at: typeof info.resetsAt === "number" ? info.resetsAt : null,
+                is_using_overage: !!info.isUsingOverage,
+                surpassed_threshold:
+                  typeof info.surpassedThreshold === "number" ? info.surpassedThreshold : null,
+                raw: info,
+              });
+            } catch (e) {
+              ctx.log("warn", "upsertRateLimit failed:",
+                e instanceof Error ? e.message : String(e));
+            }
+          }
         }
       }
     } finally {
