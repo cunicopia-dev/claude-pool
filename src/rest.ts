@@ -238,6 +238,53 @@ export async function handleRest(
     return json({ rows: registry.listRateLimitStates() });
   }
 
+  // ── full-text message search ───────────────────────────────────────────
+  //
+  // GET /api/search?q=<fts5 expression>
+  //   &limit=<1..200>            (default 20)
+  //   &role=user|assistant|system|tool
+  //   &conversation_id=<id>
+  //   &since=<epoch_ms>          inclusive lower bound on created_at
+  //   &until=<epoch_ms>          inclusive upper bound on created_at
+  //   &include_archived=1        (default 0 — archived conversations skipped)
+  //   &snippet_len=<1..64>       tokens of surrounding context (default 32)
+  //
+  // The query string is passed straight to FTS5's MATCH operator. Trigram
+  // tokenizer means substrings work without quoting; FTS5 syntax for
+  // phrases ("..."), boolean (AND/OR/NOT), and prefix (foo*) still
+  // applies. Malformed expressions return [] rather than 400 — easier to
+  // type-as-you-go in a UI.
+
+  if (url.pathname === "/api/search" && req.method === "GET") {
+    const q = url.searchParams.get("q");
+    if (!q || q.trim().length === 0) {
+      return badRequest("q is required");
+    }
+    const limit = parsePositiveInt(url.searchParams.get("limit"), 20);
+    const snippetLen = parsePositiveInt(url.searchParams.get("snippet_len"), 32);
+    const roleRaw = url.searchParams.get("role");
+    const role = roleRaw && ["user", "assistant", "system", "tool"].includes(roleRaw)
+      ? (roleRaw as "user" | "assistant" | "system" | "tool")
+      : undefined;
+    const conversationId = url.searchParams.get("conversation_id") ?? undefined;
+    const sinceRaw = url.searchParams.get("since");
+    const untilRaw = url.searchParams.get("until");
+    const since = sinceRaw ? Number.parseInt(sinceRaw, 10) : undefined;
+    const until = untilRaw ? Number.parseInt(untilRaw, 10) : undefined;
+    const includeArchived = url.searchParams.get("include_archived") === "1";
+
+    const hits = registry.searchMessages(q, {
+      limit,
+      role,
+      conversationId,
+      since: Number.isFinite(since) ? since : undefined,
+      until: Number.isFinite(until) ? until : undefined,
+      includeArchived,
+      snippetLen,
+    });
+    return json({ query: q, count: hits.length, hits });
+  }
+
   return notFound();
 }
 

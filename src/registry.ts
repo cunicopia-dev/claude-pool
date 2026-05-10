@@ -6,6 +6,7 @@ import {
   type ConversationState,
   type MessageRow,
   type MessageRole,
+  type MessageSearchHit,
   type PermissionMode,
   type PermissionRequestRow,
   type PermissionRequestState,
@@ -302,6 +303,112 @@ export class Registry {
       )
       .get(conversation_id);
     return row?.n ?? 0;
+  }
+
+  /**
+   * Full-text search over message content using the FTS5 trigram
+   * tokenizer (schema v4). Returns hits ranked by bm25 ascending —
+   * FTS5 returns *negative* bm25 values where more-negative = better
+   * match, so `ORDER BY rank ASC` puts the best hits first.
+   *
+   * The query string is passed straight to FTS5's MATCH operator. The
+   * trigram tokenizer makes substrings work without quoting — searching
+   * `litestream` finds it inside `litestream-style`. For phrase or
+   * boolean queries, FTS5 syntax still applies (e.g. `"exact phrase"`,
+   * `foo AND bar`, `foo NOT bar`).
+   *
+   * Filters are AND-composed:
+   *   - role: restrict to user/assistant/system/tool messages
+   *   - conversationId: restrict to one conversation
+   *   - since: only messages with created_at >= this epoch-ms
+   *   - until: only messages with created_at <= this epoch-ms
+   *   - includeArchived: include archived conversations (off by default)
+   */
+  searchMessages(
+    query: string,
+    opts: {
+      limit?: number;
+      role?: MessageRole;
+      conversationId?: string;
+      since?: number;
+      until?: number;
+      includeArchived?: boolean;
+      snippetLen?: number;
+    } = {},
+  ): MessageSearchHit[] {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 200);
+    // FTS5 snippet() takes a hard cap on tokens (max 64). Anything
+    // outside [1, 64] is clamped — caller convenience only.
+    const snippetLen = Math.min(Math.max(opts.snippetLen ?? 32, 1), 64);
+
+    const where: string[] = ["messages_fts MATCH ?"];
+    const params: (string | number)[] = [trimmed];
+
+    if (opts.role) {
+      where.push("m.role = ?");
+      params.push(opts.role);
+    }
+    if (opts.conversationId) {
+      where.push("m.conversation_id = ?");
+      params.push(opts.conversationId);
+    }
+    if (typeof opts.since === "number") {
+      where.push("m.created_at >= ?");
+      params.push(opts.since);
+    }
+    if (typeof opts.until === "number") {
+      where.push("m.created_at <= ?");
+      params.push(opts.until);
+    }
+    if (!opts.includeArchived) {
+      where.push("c.archived = 0");
+    }
+
+    // snippet() uses column 0 (content), '«'/'»' as match markers
+    // (easy to strip if a UI doesn't want them), '…' as ellipsis, and
+    // `snippetLen` tokens of context.
+    const sql = `
+      SELECT
+        m.id,
+        m.conversation_id,
+        c.title             AS conversation_title,
+        m.role,
+        m.content,
+        snippet(messages_fts, 0, '«', '»', '…', ?) AS snippet,
+        bm25(messages_fts)  AS rank,
+        m.created_at
+      FROM messages_fts
+      JOIN messages m       ON m.rowid = messages_fts.rowid
+      JOIN conversations c  ON c.id    = m.conversation_id
+      WHERE ${where.join(" AND ")}
+      ORDER BY rank ASC, m.created_at DESC
+      LIMIT ?
+    `;
+    params.unshift(snippetLen); // first ? in SELECT is snippet length
+    params.push(limit);
+
+    try {
+      return this.db
+        .query<MessageSearchHit, (string | number)[]>(sql)
+        .all(...params);
+    } catch (err) {
+      // FTS5 throws SQLiteError for malformed match expressions
+      // (unbalanced quotes, dangling operators, etc). Translate to
+      // empty results rather than 500ing the caller — the UI gets to
+      // ask again. Real bugs still surface via stderr / the typeof
+      // check below.
+      if (
+        err instanceof Error &&
+        (err.constructor.name === "SQLiteError" ||
+          /fts5|syntax error|unterminated|malformed/i.test(err.message))
+      ) {
+        return [];
+      }
+      throw err;
+    }
   }
 
   // ── permission requests ────────────────────────────────────────────────

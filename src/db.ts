@@ -104,7 +104,21 @@ export interface RateLimitStateRow {
   updated_at: number;
 }
 
-const SCHEMA_VERSION = 3;
+/** A single hit from `Registry.searchMessages`. Mirrors `MessageRow`
+ * plus FTS-derived fields: a snippet (with match-highlighting marks)
+ * and the bm25 rank (lower is better) the trigram tokenizer scored. */
+export interface MessageSearchHit {
+  id: string;
+  conversation_id: string;
+  conversation_title: string | null;
+  role: MessageRole;
+  content: string;
+  snippet: string;
+  rank: number;
+  created_at: number;
+}
+
+const SCHEMA_VERSION = 4;
 
 export function openDb(path: string): Database {
   const db = new Database(path, { create: true });
@@ -231,6 +245,55 @@ function migrate(db: Database): void {
           raw                  TEXT,
           updated_at           INTEGER NOT NULL
         );
+      `);
+    })();
+  }
+
+  if (current < 4) {
+    // v4: full-text search over messages.content using FTS5's trigram
+    // tokenizer. Trigram handles substring + typo-tolerant matching out
+    // of the box, which fits chat search better than the default unicode
+    // tokenizer (no need to know the exact word boundary).
+    //
+    // The virtual table is a "contentless-style external content"
+    // mirror: it doesn't store its own copy of the row, just references
+    // `messages.rowid` and pulls content via the configured columns.
+    // Keeping it in sync requires explicit triggers below — FTS5 won't
+    // auto-update from the source table.
+    //
+    // Backfill is one INSERT...SELECT after the table is created. For
+    // the corpus we have today (~250 messages) that's milliseconds; for
+    // larger corpora SQLite still streams the index build incrementally.
+    db.transaction(() => {
+      db.exec(`
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+          content,
+          content='messages',
+          content_rowid='rowid',
+          tokenize='trigram'
+        );
+
+        -- backfill the index from existing rows
+        INSERT INTO messages_fts(rowid, content)
+          SELECT rowid, content FROM messages;
+
+        -- keep the index live on writes
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_fts(rowid, content)
+            VALUES (new.rowid, new.content);
+        END;
+
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, content)
+            VALUES ('delete', old.rowid, old.content);
+        END;
+
+        CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, content)
+            VALUES ('delete', old.rowid, old.content);
+          INSERT INTO messages_fts(rowid, content)
+            VALUES (new.rowid, new.content);
+        END;
       `);
     })();
   }
