@@ -4,7 +4,7 @@
 // payloads are json, no auth (daemon binds to localhost only).
 
 import type { LogLevel } from "./config";
-import type { ConversationRow, MessageRow, PermissionRequestRow } from "./db";
+import type { ConversationRow, MessageRow, PermissionRequestRow, QuestionRequestRow } from "./db";
 import type { Registry } from "./registry";
 
 /** Default message limit on GET /api/conversations/:id. Bumped from 50
@@ -115,7 +115,7 @@ export async function handleRest(
         return badRequest("body must be a JSON object");
       }
       const obj = body as Record<string, unknown>;
-      const patch: { title?: string | null; archived?: boolean } = {};
+      const patch: { title?: string | null; archived?: boolean; model?: string } = {};
       if ("title" in obj) {
         if (obj.title !== null && typeof obj.title !== "string") {
           return badRequest("title must be string or null");
@@ -127,6 +127,12 @@ export async function handleRest(
           return badRequest("archived must be boolean");
         }
         patch.archived = obj.archived;
+      }
+      if ("model" in obj) {
+        if (typeof obj.model !== "string" || obj.model.length === 0) {
+          return badRequest("model must be a non-empty string");
+        }
+        patch.model = obj.model;
       }
       const updated = registry.patchConversation(id, patch);
       if (!updated) return notFound();
@@ -238,6 +244,28 @@ export async function handleRest(
     return json({ rows: registry.listRateLimitStates() });
   }
 
+  // GET /api/rate-limits/snapshots?type=<bucket>&since=<ms>&limit=<n>
+  // Append-only history for time-series UIs.
+  if (url.pathname === "/api/rate-limits/snapshots" && req.method === "GET") {
+    const sinceRaw = url.searchParams.get("since");
+    const since = sinceRaw ? Number.parseInt(sinceRaw, 10) : 0;
+    const limit = parsePositiveInt(url.searchParams.get("limit"), 1000);
+    const type = url.searchParams.get("type") ?? undefined;
+    return json({
+      rows: registry.listRateLimitSnapshots({
+        rate_limit_type: type,
+        since: Number.isFinite(since) ? since : 0,
+        limit,
+      }),
+    });
+  }
+
+  // GET /api/rate-limits/derived
+  // Per-bucket cap estimate computed from snapshot deltas × turn_usage.
+  if (url.pathname === "/api/rate-limits/derived" && req.method === "GET") {
+    return json({ rows: registry.deriveRateLimitCaps() });
+  }
+
   // ── full-text message search ───────────────────────────────────────────
   //
   // GET /api/search?q=<fts5 expression>
@@ -315,6 +343,17 @@ export interface SerializedPendingPermission {
   created_at: number;
 }
 
+/** Currently-pending AskUserQuestion serialized for the dashboard. Lets
+ * a fresh page load (or a tab that missed the live frame) re-render the
+ * interactive card without round-tripping the model. `questions` is the
+ * verbatim AskUserQuestionInput shape. */
+export interface SerializedPendingQuestion {
+  request_id: string;
+  tool_use_id: string | null;
+  questions: unknown;
+  created_at: number;
+}
+
 export interface SerializedConversation {
   id: string;
   title: string | null;
@@ -334,6 +373,10 @@ export interface SerializedConversation {
    * `pending_permission_request` cache: pool is the only writer of
    * permission state, so the conversation always knows. */
   pending_permission: SerializedPendingPermission | null;
+  /** Most recent unresolved AskUserQuestion request, or null. Same
+   * argument as pending_permission — pool owns the ledger so a refresh
+   * doesn't lose the in-flight card. */
+  pending_question: SerializedPendingQuestion | null;
   /** First user message, one-line, trimmed. Only included when the
    * caller asked for it (`?with_preview=1` on listing or always on
    * detail), since it's a separate query per row. */
@@ -361,6 +404,9 @@ export function serializeConversation(
     pending_permission: serializePending(
       registry.findPendingPermissionForConversation(row.id),
     ),
+    pending_question: serializePendingQuestion(
+      registry.findPendingQuestionForConversation(row.id),
+    ),
   };
   if (opts.withPreview) {
     out.preview = registry.firstUserMessagePreview(row.id);
@@ -376,6 +422,18 @@ function serializePending(
     request_id: row.id,
     tool: row.tool,
     input: safeParse(row.input),
+    created_at: row.created_at,
+  };
+}
+
+function serializePendingQuestion(
+  row: QuestionRequestRow | null,
+): SerializedPendingQuestion | null {
+  if (!row) return null;
+  return {
+    request_id: row.id,
+    tool_use_id: row.tool_use_id,
+    questions: safeParse(row.questions),
     created_at: row.created_at,
   };
 }

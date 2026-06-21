@@ -10,6 +10,9 @@ import {
   type PermissionMode,
   type PermissionRequestRow,
   type PermissionRequestState,
+  type QuestionRequestRow,
+  type QuestionRequestState,
+  type RateLimitSnapshotRow,
   type RateLimitStateRow,
   type TurnUsageRow,
   type UsageSource,
@@ -38,6 +41,25 @@ export interface CreatePermissionRequestInput {
   conversation_id: string;
   tool: string;
   input: unknown;
+}
+
+export interface CreateQuestionRequestInput {
+  conversation_id: string;
+  /** SDK-provided tool_use id, when the hook had access to it. May be
+   * null if the hook fired without one (defensive — shouldn't happen on
+   * current SDK versions but kept optional). */
+  tool_use_id: string | null;
+  /** Verbatim AskUserQuestionInput.questions array. Stored as JSON so
+   * the UI gets the same structure the model produced. */
+  questions: unknown;
+}
+
+export interface ResolveQuestionRequestInput {
+  /** Map of question text → chosen label (or comma-separated labels for
+   * multiSelect, or the freeform "Other" text). */
+  answers: Record<string, string>;
+  /** Optional per-question metadata (preview captures, freeform notes). */
+  annotations?: Record<string, { preview?: string; notes?: string }>;
 }
 
 /**
@@ -163,7 +185,7 @@ export class Registry {
 
   patchConversation(
     id: string,
-    patch: { title?: string | null; archived?: boolean },
+    patch: { title?: string | null; archived?: boolean; model?: string },
   ): ConversationRow | null {
     const sets: string[] = [];
     const values: (string | number | null)[] = [];
@@ -175,6 +197,10 @@ export class Registry {
     if (patch.archived !== undefined) {
       sets.push("archived = ?");
       values.push(patch.archived ? 1 : 0);
+    }
+    if (patch.model !== undefined) {
+      sets.push("model = ?");
+      values.push(patch.model);
     }
 
     if (sets.length === 0) return this.getConversation(id);
@@ -469,6 +495,105 @@ export class Registry {
     return row ?? null;
   }
 
+  // ── question requests (AskUserQuestion) ────────────────────────────────
+
+  createQuestionRequest(input: CreateQuestionRequestInput): QuestionRequestRow {
+    const id = shortId();
+    const now = Date.now();
+    const questionsJson = JSON.stringify(input.questions);
+
+    this.db.run(
+      `INSERT INTO question_requests
+         (id, conversation_id, tool_use_id, questions, answers, state, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, NULL, 'pending', ?, NULL)`,
+      [id, input.conversation_id, input.tool_use_id, questionsJson, now],
+    );
+
+    return {
+      id,
+      conversation_id: input.conversation_id,
+      tool_use_id: input.tool_use_id,
+      questions: questionsJson,
+      answers: null,
+      state: "pending",
+      created_at: now,
+      resolved_at: null,
+    };
+  }
+
+  /** Find the most recent pending AskUserQuestion for a conversation —
+   * used by UI on first paint (or after a refresh) so a question doesn't
+   * disappear just because the live socket frame was missed. */
+  findPendingQuestionForConversation(
+    conversation_id: string,
+  ): QuestionRequestRow | null {
+    const row = this.db
+      .query<QuestionRequestRow, [string]>(
+        `SELECT * FROM question_requests
+           WHERE conversation_id = ? AND state = 'pending'
+           ORDER BY created_at DESC
+           LIMIT 1`,
+      )
+      .get(conversation_id);
+    return row ?? null;
+  }
+
+  /** Get any question row by id (any state). Lets the WS handler tell
+   * stale/duplicate answers (`state != 'pending'`) from real ones. */
+  getQuestionRequest(id: string): QuestionRequestRow | null {
+    const row = this.db
+      .query<QuestionRequestRow, [string]>(
+        `SELECT * FROM question_requests WHERE id = ?`,
+      )
+      .get(id);
+    return row ?? null;
+  }
+
+  /** Mark a question as answered with the user's structured response.
+   * No-op (returns null) if the row already left 'pending' — guards
+   * against a race between an in-flight answer and a timeout/expire. */
+  resolveQuestionRequest(
+    id: string,
+    response: ResolveQuestionRequestInput,
+  ): QuestionRequestRow | null {
+    const payload: { answers: Record<string, string>; annotations?: ResolveQuestionRequestInput["annotations"] } = {
+      answers: response.answers,
+    };
+    if (response.annotations) payload.annotations = response.annotations;
+    this.db.run(
+      `UPDATE question_requests
+         SET state = 'answered', answers = ?, resolved_at = ?
+       WHERE id = ? AND state = 'pending'`,
+      [JSON.stringify(payload), Date.now(), id],
+    );
+    return this.getQuestionRequest(id);
+  }
+
+  /** Force a question into 'expired'. Used when the worker's await
+   * times out or the daemon shuts down with pending awaiters. */
+  expireQuestionRequest(id: string): QuestionRequestRow | null {
+    this.db.run(
+      `UPDATE question_requests
+         SET state = 'expired', resolved_at = ?
+       WHERE id = ? AND state = 'pending'`,
+      [Date.now(), id],
+    );
+    return this.getQuestionRequest(id);
+  }
+
+  /** Mark every pending question for a conversation as expired in one
+   * shot. Used by the worker's interrupt path so a stop button doesn't
+   * leave a phantom card sitting on the dashboard. */
+  expirePendingQuestionsForConversation(conversation_id: string): number {
+    const res = this.db.run(
+      `UPDATE question_requests
+         SET state = 'expired', resolved_at = ?
+       WHERE conversation_id = ? AND state = 'pending'`,
+      [Date.now(), conversation_id],
+    );
+    return Number(res.changes ?? 0);
+  }
+
   // ── usage capture ──────────────────────────────────────────────────────
   //
   // The SDK's `result` event hands us tokens, cache hits/creations, and a
@@ -601,6 +726,38 @@ export class Registry {
       ? null
       : JSON.stringify(input.raw);
 
+    // Read previous state so we can decide whether the new event is
+    // worth appending to history. Without this filter, identical
+    // back-to-back events (same status, same utilization) would still
+    // create snapshot rows on every turn — pure noise.
+    const prev = this.db
+      .query<{
+        utilization: number | null;
+        status: string;
+        resets_at: number | null;
+        is_using_overage: number;
+      }, [string]>(
+        `SELECT utilization, status, resets_at, is_using_overage
+           FROM rate_limit_state
+          WHERE rate_limit_type = ?`,
+      )
+      .get(input.rate_limit_type);
+
+    // Merge-upsert semantics: if the incoming row is missing a field
+    // (most common: SDK rate_limit_event arrives without utilization)
+    // we preserve whatever non-null value we already have. Without this,
+    // the SDK's partial events wipe the OAuth poller's complete data on
+    // any bucket the SDK happens to push between polls.
+    //
+    // Status is always replaced (the SDK is authoritative on status
+    // transitions). Utilization, resets_at, and surpassed_threshold
+    // coalesce. is_using_overage replaces (it's a boolean flag, no
+    // "missing" state).
+    const utilMerged =
+      input.utilization != null ? input.utilization : (prev?.utilization ?? null);
+    const resetsMerged =
+      input.resets_at != null ? input.resets_at : (prev?.resets_at ?? null);
+
     this.db.run(
       `INSERT INTO rate_limit_state
          (rate_limit_type, status, utilization, resets_at,
@@ -608,10 +765,12 @@ export class Registry {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(rate_limit_type) DO UPDATE SET
          status              = excluded.status,
-         utilization         = excluded.utilization,
-         resets_at           = excluded.resets_at,
+         -- keep existing util/resets when incoming is NULL
+         utilization         = COALESCE(excluded.utilization, rate_limit_state.utilization),
+         resets_at           = COALESCE(excluded.resets_at,   rate_limit_state.resets_at),
          is_using_overage    = excluded.is_using_overage,
-         surpassed_threshold = excluded.surpassed_threshold,
+         surpassed_threshold = COALESCE(excluded.surpassed_threshold,
+                                        rate_limit_state.surpassed_threshold),
          raw                 = excluded.raw,
          updated_at          = excluded.updated_at`,
       [
@@ -626,11 +785,82 @@ export class Registry {
       ],
     );
 
+    // Snapshot policy: keep volume low by *gating* on time + meaningful
+    // transitions. Without this, polling every 60s would write ~10k
+    // rows/week per bucket — useful for a real-time graph, useless for
+    // history. Rules:
+    //
+    //   ALWAYS snapshot on:
+    //     - first observation of a bucket
+    //     - status transition          (allowed → warning → rejected)
+    //     - reset-window change        (bucket rolled over)
+    //     - overage flag flip
+    //
+    //   OTHERWISE snapshot only if:
+    //     - utilization changed       AND
+    //     - it's been ≥ 1 hour since the last snapshot for this bucket
+    //
+    // Tunable via POOL_SNAPSHOT_MIN_INTERVAL_MS (default 1h).
+    const HOUR_MS = 60 * 60 * 1000;
+    const minIntervalMs = (() => {
+      const raw = process.env.POOL_SNAPSHOT_MIN_INTERVAL_MS;
+      if (!raw) return HOUR_MS;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) && n > 0 ? n : HOUR_MS;
+    })();
+
+    const statusChanged   = !prev || (prev.status ?? null) !== input.status;
+    const resetsChanged   = !prev || resetsMerged !== (prev.resets_at ?? null);
+    const overageChanged  = !prev
+      || (prev.is_using_overage ? 1 : 0) !== (input.is_using_overage ? 1 : 0);
+    const utilChanged     = utilMerged !== (prev?.utilization ?? null);
+
+    let withinCooldown = false;
+    if (prev && !statusChanged && !resetsChanged && !overageChanged) {
+      // Look up the latest snapshot for this bucket and check its age.
+      const lastSnap = this.db
+        .query<{ observed_at: number }, [string]>(
+          `SELECT observed_at FROM rate_limit_snapshots
+             WHERE rate_limit_type = ?
+             ORDER BY observed_at DESC LIMIT 1`,
+        )
+        .get(input.rate_limit_type);
+      if (lastSnap && now - lastSnap.observed_at < minIntervalMs) {
+        withinCooldown = true;
+      }
+    }
+
+    const changed =
+      !prev
+      || statusChanged
+      || resetsChanged
+      || overageChanged
+      || (utilChanged && !withinCooldown);
+
+    if (changed) {
+      this.db.run(
+        `INSERT INTO rate_limit_snapshots
+           (rate_limit_type, status, utilization, resets_at,
+            is_using_overage, surpassed_threshold, raw, observed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          input.rate_limit_type,
+          input.status,
+          utilMerged,
+          resetsMerged,
+          input.is_using_overage ? 1 : 0,
+          input.surpassed_threshold ?? null,
+          raw,
+          now,
+        ],
+      );
+    }
+
     return {
       rate_limit_type: input.rate_limit_type,
       status: input.status,
-      utilization: input.utilization ?? null,
-      resets_at: input.resets_at ?? null,
+      utilization: utilMerged,
+      resets_at: resetsMerged,
       is_using_overage: input.is_using_overage ? 1 : 0,
       surpassed_threshold: input.surpassed_threshold ?? null,
       raw,
@@ -644,5 +874,205 @@ export class Registry {
         `SELECT * FROM rate_limit_state ORDER BY rate_limit_type ASC`,
       )
       .all();
+  }
+
+  /** Snapshot history for a given bucket (or all buckets), newest first.
+   * `since` is an epoch ms; pass 0 (or omit) for everything. Used by
+   * dashboards to graph utilization over time. */
+  listRateLimitSnapshots(opts: {
+    rate_limit_type?: string;
+    since?: number;
+    limit?: number;
+  } = {}): RateLimitSnapshotRow[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 500, 5000));
+    const since = opts.since ?? 0;
+    if (opts.rate_limit_type) {
+      return this.db
+        .query<RateLimitSnapshotRow, [string, number, number]>(
+          `SELECT * FROM rate_limit_snapshots
+             WHERE rate_limit_type = ? AND observed_at >= ?
+             ORDER BY observed_at DESC
+             LIMIT ?`,
+        )
+        .all(opts.rate_limit_type, since, limit);
+    }
+    return this.db
+      .query<RateLimitSnapshotRow, [number, number]>(
+        `SELECT * FROM rate_limit_snapshots
+           WHERE observed_at >= ?
+           ORDER BY observed_at DESC
+           LIMIT ?`,
+      )
+      .all(since, limit);
+  }
+
+  /**
+   * Estimate the actual token cap for each rate-limit bucket by joining
+   * snapshot history against turn_usage.
+   *
+   * For each consecutive pair of snapshots (s_a, s_b) within the same
+   * reset window for a bucket:
+   *   ΔU         = s_b.utilization - s_a.utilization        (must be > 0)
+   *   tokens     = SUM(turn_usage tokens between observed_at)
+   *   tokens_per_pct = tokens / (ΔU * 100)
+   *   cap_estimate   = tokens_per_pct * 100
+   *
+   * "tokens" depends on what the bucket counts:
+   *   - five_hour, seven_day, overage → all input + cache + output across all models
+   *   - seven_day_sonnet               → same, but only sonnet model rows
+   *   - seven_day_opus                 → same, but only opus model rows
+   *
+   * We average cap_estimate across pairs (median would be more robust;
+   * a small N here makes mean fine for now). NULL when we don't have
+   * two usable snapshots yet.
+   *
+   * `tokens` for cap-counting purposes is total billable input-equivalent:
+   *     input + cache_creation + cache_read + output
+   *
+   * Anthropic's plan limits are "tokens used" as they meter them; we
+   * don't know exactly how they normalize cache reads/writes, so this
+   * is a best-effort. Discrepancies are useful signal in their own
+   * right — divergence between estimated cap and reality tells us
+   * whether reads/writes are weighted differently.
+   */
+  deriveRateLimitCaps(): Array<{
+    rate_limit_type: string;
+    pairs: number;
+    tokens_per_percent: number | null;
+    estimated_cap_tokens: number | null;
+    last_observed_at: number | null;
+    last_utilization: number | null;
+  }> {
+    const types = this.db
+      .query<{ rate_limit_type: string }, []>(
+        `SELECT DISTINCT rate_limit_type FROM rate_limit_snapshots`,
+      )
+      .all();
+
+    const out: Array<{
+      rate_limit_type: string;
+      pairs: number;
+      tokens_per_percent: number | null;
+      estimated_cap_tokens: number | null;
+      last_observed_at: number | null;
+      last_utilization: number | null;
+    }> = [];
+
+    for (const { rate_limit_type } of types) {
+      const snaps = this.db
+        .query<{
+          observed_at: number;
+          utilization: number | null;
+          resets_at: number | null;
+        }, [string]>(
+          `SELECT observed_at, utilization, resets_at
+             FROM rate_limit_snapshots
+            WHERE rate_limit_type = ?
+            ORDER BY observed_at ASC`,
+        )
+        .all(rate_limit_type);
+
+      if (snaps.length < 2) {
+        out.push({
+          rate_limit_type,
+          pairs: 0,
+          tokens_per_percent: null,
+          estimated_cap_tokens: null,
+          last_observed_at: snaps[snaps.length - 1]?.observed_at ?? null,
+          last_utilization: snaps[snaps.length - 1]?.utilization ?? null,
+        });
+        continue;
+      }
+
+      // Bucket → model filter for tokens-billed lookup.
+      const modelFilter = modelFilterFor(rate_limit_type);
+
+      const ratios: number[] = [];
+      for (let i = 1; i < snaps.length; i++) {
+        const a = snaps[i - 1]!;
+        const b = snaps[i]!;
+        // skip pair if reset window changed (utilization reset)
+        if (a.resets_at != null && b.resets_at != null && a.resets_at !== b.resets_at) continue;
+        if (a.utilization == null || b.utilization == null) continue;
+        const dU = b.utilization - a.utilization; // 0..1 fraction
+        if (dU <= 0) continue;
+
+        const tokens = this.tokensBilledBetween(a.observed_at, b.observed_at, modelFilter);
+        if (tokens <= 0) continue;
+
+        // tokens per *percent* (integer-ish), so cap = ratio * 100
+        const tokensPerPct = tokens / (dU * 100);
+        ratios.push(tokensPerPct);
+      }
+
+      if (ratios.length === 0) {
+        out.push({
+          rate_limit_type,
+          pairs: 0,
+          tokens_per_percent: null,
+          estimated_cap_tokens: null,
+          last_observed_at: snaps[snaps.length - 1]?.observed_at ?? null,
+          last_utilization: snaps[snaps.length - 1]?.utilization ?? null,
+        });
+        continue;
+      }
+
+      const mean = ratios.reduce((s, x) => s + x, 0) / ratios.length;
+      out.push({
+        rate_limit_type,
+        pairs: ratios.length,
+        tokens_per_percent: mean,
+        estimated_cap_tokens: mean * 100,
+        last_observed_at: snaps[snaps.length - 1]?.observed_at ?? null,
+        last_utilization: snaps[snaps.length - 1]?.utilization ?? null,
+      });
+    }
+
+    return out;
+  }
+
+  /** Internal: sum of (input + cache_creation + cache_read + output)
+   * across turn_usage rows in [start, end], optionally filtered by a
+   * model substring (e.g. "sonnet"). */
+  private tokensBilledBetween(
+    startMs: number,
+    endMs: number,
+    modelFilter: string | null,
+  ): number {
+    const SQL_BASE = `
+      SELECT COALESCE(SUM(
+        input_tokens
+        + output_tokens
+        + cache_creation_input_tokens
+        + cache_read_input_tokens
+      ), 0) AS total
+      FROM turn_usage
+      WHERE created_at > ? AND created_at <= ?
+    `;
+    if (modelFilter) {
+      const row = this.db.query(`${SQL_BASE} AND model LIKE ?`).get(
+        startMs,
+        endMs,
+        `%${modelFilter}%`,
+      ) as { total: number } | null;
+      return row?.total ?? 0;
+    }
+    const row = this.db.query(SQL_BASE).get(startMs, endMs) as
+      | { total: number }
+      | null;
+    return row?.total ?? 0;
+  }
+}
+
+/** Map a rate-limit bucket to a model-name substring filter for
+ * tokens-billed lookups. Buckets that count all traffic return null. */
+function modelFilterFor(rateLimitType: string): string | null {
+  switch (rateLimitType) {
+    case "seven_day_sonnet":
+      return "sonnet";
+    case "seven_day_opus":
+      return "opus";
+    default:
+      return null;
   }
 }

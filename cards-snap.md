@@ -1,0 +1,77 @@
+- generic [ref=e3]:
+  - complementary [ref=e4]:
+    - generic [ref=e5]:
+      - generic [ref=e6]: C4
+      - generic [ref=e7]: Control
+    - navigation [ref=e8]:
+      - link "Dashboard" [ref=e9] [cursor=pointer]:
+        - /url: /
+        - generic [ref=e11]: Dashboard
+      - link "Chat" [ref=e12] [cursor=pointer]:
+        - /url: /chat
+        - generic [ref=e14]: Chat
+      - link "Voice" [ref=e15] [cursor=pointer]:
+        - /url: /voice
+        - generic [ref=e17]: Voice
+      - link "TTS" [ref=e18] [cursor=pointer]:
+        - /url: /tts
+        - generic [ref=e20]: TTS
+      - link "Artifacts" [ref=e21] [cursor=pointer]:
+        - /url: /artifacts
+        - generic [ref=e23]: Artifacts
+      - link "Cards" [ref=e24] [cursor=pointer]:
+        - /url: /tasks
+        - generic [ref=e26]: Cards
+      - link "Compound" [ref=e27] [cursor=pointer]:
+        - /url: /home
+        - generic [ref=e29]: Compound
+      - link "Finance" [ref=e30] [cursor=pointer]:
+        - /url: /finance
+        - generic [ref=e32]: Finance
+      - link "Workouts" [ref=e33] [cursor=pointer]:
+        - /url: /workouts
+        - generic [ref=e35]: Workouts
+      - link "Devices" [ref=e36] [cursor=pointer]:
+        - /url: /devices
+        - generic [ref=e38]: Devices
+      - link "Graph" [ref=e39] [cursor=pointer]:
+        - /url: /graph
+        - generic [ref=e41]: Graph
+      - link "Usage" [ref=e42] [cursor=pointer]:
+        - /url: /usage
+        - generic [ref=e44]: Usage
+      - link "Settings" [ref=e45] [cursor=pointer]:
+        - /url: /settings
+        - generic [ref=e47]: Settings
+    - generic [ref=e48]:
+      - button [ref=e49] [cursor=pointer]
+      - button [ref=e51] [cursor=pointer]
+  - main [ref=e53]:
+    - generic [ref=e56]:
+      - generic [ref=e57]:
+        - generic [ref=e58]:
+          - heading "Cards" [level=1] [ref=e59]
+          - generic [ref=e60]
+        - generic [ref=e100]:
+          - button "Search (⌘K)" [ref=e101] [cursor=pointer]
+          - generic [ref=e103]: "134"
+          - button "labels" [ref=e104] [cursor=pointer]
+      - generic [ref=e191]:
+        - generic [ref=e192]:
+          - generic [ref=e193]
+          - generic [ref=e196]
+        - generic [ref=e1197]:
+          - generic [ref=e1198]
+          - generic [ref=e1201]
+        - generic [ref=e1274]:
+          - generic [ref=e1275]
+          - generic [ref=e1278]
+        - generic [ref=e1330]:
+          - generic [ref=e1331]
+          - generic [ref=e1334]
+        - generic [ref=e1409]:
+          - generic [ref=e1410]
+          - generic [ref=e1413]
+        - generic [ref=e2262]:
+          - generic [ref=e2263]
+          - generic [ref=e2266]

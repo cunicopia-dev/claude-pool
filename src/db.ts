@@ -8,6 +8,7 @@ import { Database } from "bun:sqlite";
 
 export type ConversationState = "idle" | "queued" | "running" | "hand_raised";
 export type PermissionRequestState = "pending" | "allowed" | "denied";
+export type QuestionRequestState = "pending" | "answered" | "expired";
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
 /** Mirrors @anthropic-ai/claude-agent-sdk's PermissionMode. `default` is
@@ -50,6 +51,30 @@ export interface PermissionRequestRow {
   tool: string;
   input: string; // JSON
   state: PermissionRequestState;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+/** AskUserQuestion ledger row. Lives parallel to permission_requests
+ * because the lifecycle is different: there's no allow/deny, just
+ * pending → answered, and the payload we care about is the structured
+ * answer the user picked. Persisted so the C4 web dashboard can re-paint
+ * a pending question after a refresh — without this row, a page reload
+ * mid-question would leave the model blocked on a hook that no UI knows
+ * to answer. */
+export interface QuestionRequestRow {
+  id: string;
+  conversation_id: string;
+  /** The tool_use id from the SDK hook (when supplied). Lets UIs swap
+   * the matching tool pill for the interactive card instead of stacking
+   * a separate widget. */
+  tool_use_id: string | null;
+  /** Verbatim AskUserQuestionInput, JSON-encoded. */
+  questions: string;
+  /** Stringified AskUserQuestionOutput once the user answers; null while
+   * pending. */
+  answers: string | null;
+  state: QuestionRequestState;
   created_at: number;
   resolved_at: number | null;
 }
@@ -118,7 +143,23 @@ export interface MessageSearchHit {
   created_at: number;
 }
 
-const SCHEMA_VERSION = 4;
+/** Append-only history of rate-limit events. `rate_limit_state` is the
+ * current snapshot per bucket; this table is every snapshot we've ever
+ * seen. Used to graph utilization over time AND to reverse-engineer the
+ * actual token cap by joining against turn_usage between snapshots. */
+export interface RateLimitSnapshotRow {
+  id: number;
+  rate_limit_type: string;
+  status: string;
+  utilization: number | null;
+  resets_at: number | null;
+  is_using_overage: number;
+  surpassed_threshold: number | null;
+  raw: string | null;
+  observed_at: number;
+}
+
+const SCHEMA_VERSION = 6;
 
 export function openDb(path: string): Database {
   const db = new Database(path, { create: true });
@@ -294,6 +335,71 @@ function migrate(db: Database): void {
           INSERT INTO messages_fts(rowid, content)
             VALUES (new.rowid, new.content);
         END;
+      `);
+    })();
+  }
+
+  if (current < 5) {
+    // v5: append-only rate-limit snapshot history.
+    //
+    // `rate_limit_state` keeps only the latest row per bucket — which is
+    // perfect for "what's my utilization right now" but useless for
+    // figuring out *how much I've actually spent* against a bucket. With
+    // a history we can:
+    //   - graph utilization over a week / 5h window
+    //   - infer the actual token cap by joining against turn_usage:
+    //       cap ≈ 100 / (Δutilization / tokens_billed_in_window)
+    //
+    // Inserts come from upsertRateLimit alongside the state upsert,
+    // gated to "only if utilization actually changed" to avoid noise.
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE rate_limit_snapshots (
+          id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+          rate_limit_type      TEXT NOT NULL,
+          status               TEXT NOT NULL,
+          utilization          REAL,
+          resets_at            INTEGER,
+          is_using_overage     INTEGER NOT NULL DEFAULT 0
+                               CHECK (is_using_overage IN (0,1)),
+          surpassed_threshold  REAL,
+          raw                  TEXT,
+          observed_at          INTEGER NOT NULL
+        );
+        CREATE INDEX idx_rl_snap_type_time
+          ON rate_limit_snapshots (rate_limit_type, observed_at DESC);
+        CREATE INDEX idx_rl_snap_observed
+          ON rate_limit_snapshots (observed_at DESC);
+      `);
+    })();
+  }
+
+  if (current < 6) {
+    // v6: AskUserQuestion ledger.
+    //
+    // Parallel to permission_requests but with a different lifecycle —
+    // there's no allow/deny, just pending → answered (or expired on
+    // timeout). Stores the SDK's AskUserQuestionInput.questions verbatim
+    // so the dashboard can re-render the card after a page reload
+    // without round-tripping the model. `answers` stays NULL until the
+    // user picks an option (or types "Other" text); a `state` change to
+    // 'answered' is the signal to the worker's pending await map.
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE question_requests (
+          id              TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL
+                          REFERENCES conversations(id) ON DELETE CASCADE,
+          tool_use_id     TEXT,
+          questions       TEXT NOT NULL,
+          answers         TEXT,
+          state           TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (state IN ('pending','answered','expired')),
+          created_at      INTEGER NOT NULL,
+          resolved_at     INTEGER
+        );
+        CREATE INDEX idx_question_requests_conversation
+          ON question_requests (conversation_id, created_at);
       `);
     })();
   }

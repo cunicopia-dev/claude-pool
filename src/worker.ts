@@ -199,6 +199,124 @@ export const sdkWorker: WorkerFn = async (ctx) => {
     // mode — that's the explicit acknowledgement that the gate is gone.
     // For every other mode the relay path runs as before.
     const bypassPermissions = conv.permission_mode === "bypassPermissions";
+
+    // PreToolUse hook scoped to AskUserQuestion.
+    //
+    // Why a hook instead of canUseTool: hooks fire even when the
+    // conversation is in bypassPermissions mode (the SDK explicitly
+    // documents "PreToolUse hook denies bypass canUseTool"), and c4's
+    // chat path defaults to bypass. Without this we lose the chance to
+    // intercept questions on every conversation kc actually uses.
+    //
+    // What we do:
+    //   1. Persist a question_requests row with the model's structured
+    //      questions[] array.
+    //   2. Broadcast a question_request frame to subscribers so UIs can
+    //      render an interactive card.
+    //   3. Park on awaitQuestion(request_id) — same mechanism as
+    //      awaitPermission, just resolves with structured answers.
+    //   4. Return decision='deny' with the structured answer baked into
+    //      permissionDecisionReason. The SDK delivers that string to the
+    //      model as the tool_result content. It IS technically flagged
+    //      is_error=true, but Claude treats the reason as the answer
+    //      payload — same handling pattern as a canUseTool deny.
+    //
+    // If parsing the model's input fails (e.g. a malformed questions
+    // array), we fall through to allow — letting the built-in's own
+    // error path fire is more transparent than swallowing the failure.
+    const askUserQuestionHook = async (
+      input: {
+        hook_event_name: string;
+        tool_name?: string;
+        tool_input?: unknown;
+        tool_use_id?: string;
+      },
+    ): Promise<{
+      hookSpecificOutput?: {
+        hookEventName: "PreToolUse";
+        permissionDecision?: "allow" | "deny" | "ask" | "defer";
+        permissionDecisionReason?: string;
+      };
+    }> => {
+      if (input.tool_name !== "AskUserQuestion") {
+        // Hook matcher should already filter, but defensive.
+        return {};
+      }
+      const ti = input.tool_input as { questions?: unknown } | null;
+      const questions = ti && Array.isArray(ti.questions) ? ti.questions : null;
+      if (!questions || !questions.length) {
+        // Malformed — let the built-in handle it so the error is visible.
+        return {};
+      }
+
+      const row = ctx.registry.createQuestionRequest({
+        conversation_id: ctx.conversation_id,
+        tool_use_id: input.tool_use_id ?? null,
+        questions,
+      });
+
+      // Hand-raised mirrors the permission relay's UX cue — the
+      // sidebar dot in c4 flips amber, status pills update, etc.
+      ctx.setState("hand_raised");
+
+      // Coerce questions to the wire shape (mirrors AskUserQuestionInput
+      // schema in @anthropic-ai/claude-agent-sdk/sdk-tools.d.ts).
+      const wireQuestions = questions.map((q: any) => ({
+        question: String(q?.question ?? ""),
+        header: String(q?.header ?? ""),
+        multiSelect: Boolean(q?.multiSelect),
+        options: Array.isArray(q?.options)
+          ? q.options.map((o: any) => ({
+              label: String(o?.label ?? ""),
+              description: String(o?.description ?? ""),
+              ...(typeof o?.preview === "string" ? { preview: o.preview } : {}),
+            }))
+          : [],
+      }));
+
+      ctx.emit({
+        type: "question_request",
+        request_id: row.id,
+        conversation_id: ctx.conversation_id,
+        tool_use_id: input.tool_use_id ?? null,
+        questions: wireQuestions,
+      });
+
+      let response: {
+        answers: Record<string, string>;
+        annotations?: Record<string, { preview?: string; notes?: string }>;
+      };
+      try {
+        response = await ctx.awaitQuestion({
+          request_id: row.id,
+          conversation_id: ctx.conversation_id,
+        });
+      } finally {
+        // Back to running regardless — the worker still has work to do
+        // after the hook returns (model reads the result, may emit more
+        // deltas / tool calls).
+        ctx.setState("running");
+      }
+
+      // Build the AskUserQuestionOutput-shaped payload the model expects.
+      // The SDK delivers `permissionDecisionReason` as the tool_result
+      // content (with is_error=true, but Claude reads the content), so
+      // the JSON shape gets the model right back on rails.
+      const payload = {
+        questions: wireQuestions,
+        answers: response.answers ?? {},
+        ...(response.annotations ? { annotations: response.annotations } : {}),
+      };
+
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: JSON.stringify(payload),
+        },
+      };
+    };
+
     const sdkOpts: Options = {
       ...(bypassPermissions
         ? {
@@ -207,6 +325,26 @@ export const sdkWorker: WorkerFn = async (ctx) => {
           }
         : { canUseTool }),
       includePartialMessages: true,
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "AskUserQuestion",
+            // Long timeout because we're waiting on a human. The
+            // server-side awaitQuestion has its own permission-relay
+            // timeout that fires first and auto-expires, so this is the
+            // outer bound for the rare case where the SDK times the
+            // hook out before the registry timer fires.
+            timeout: 600,
+            hooks: [
+              async (input: unknown) => {
+                return await askUserQuestionHook(
+                  input as Parameters<typeof askUserQuestionHook>[0],
+                );
+              },
+            ],
+          },
+        ],
+      },
       ...(CLAUDE_BINARY ? { pathToClaudeCodeExecutable: CLAUDE_BINARY } : {}),
       ...(conv.system_prompt ? { systemPrompt: conv.system_prompt } : {}),
       ...(conv.model ? { model: conv.model } : {}),
@@ -535,6 +673,15 @@ export const sdkWorker: WorkerFn = async (ctx) => {
       persistAssistant();
     }
   } finally {
+    // Expire any AskUserQuestion rows still pending for this
+    // conversation — happens when the model abandoned the tool, the
+    // turn was interrupted before the user answered, or the SDK
+    // returned without firing the hook's await. Without this, the
+    // dashboard would render a phantom "answer me" card on next load.
+    // expirePendingQuestionsForConversation is a no-op when nothing is
+    // pending, so this is safe to call unconditionally.
+    try { ctx.registry.expirePendingQuestionsForConversation(ctx.conversation_id); }
+    catch (e) { ctx.log("warn", "expire pending questions failed:", e); }
     ctx.setState("idle");
     release();
   }

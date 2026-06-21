@@ -18,6 +18,7 @@ import type {
   InterruptMessage,
   OutboundMessage,
   PermissionResponseMessage,
+  QuestionResponseMessage,
   SubmitMessage,
   SubscribeMessage,
 } from "./protocol";
@@ -67,6 +68,21 @@ export interface PendingPermission {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** Pending AskUserQuestion awaiter. Holds the resolver the worker's
+ * PreToolUse hook is parked on; the WS message handler looks the entry
+ * up by request_id, fires resolve() with the user's structured answer,
+ * and the hook returns to the SDK with permissionDecision='deny' and the
+ * answer baked into permissionDecisionReason. */
+export interface PendingQuestion {
+  conversation_id: string;
+  resolve: (response: {
+    answers: Record<string, string>;
+    annotations?: Record<string, { preview?: string; notes?: string }>;
+  }) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 // ── worker contract ───────────────────────────────────────────────────────
 
 export type WorkerFn = (ctx: WorkerCtx) => Promise<void>;
@@ -90,6 +106,17 @@ export interface WorkerCtx {
     tool: string;
     input: unknown;
   }) => Promise<"allow" | "deny">;
+  /** Wait for an out-of-band answer to an AskUserQuestion request. The
+   * caller persists the row + broadcasts the request_id; this just
+   * parks on the resolver. Resolves with the user's structured answer
+   * (matches AskUserQuestionOutput shape, minus the questions echo). */
+  awaitQuestion: (req: {
+    request_id: string;
+    conversation_id: string;
+  }) => Promise<{
+    answers: Record<string, string>;
+    annotations?: Record<string, { preview?: string; notes?: string }>;
+  }>;
   /** structured logger (level-prefixed) */
   log: Logger;
 }
@@ -130,6 +157,11 @@ export function startServer(opts: ServerOptions): ServerHandle {
   const subscribers = new Map<string, Set<ServerWebSocket<SocketData>>>();
   // request_id → pending permission resolver
   const pending = new Map<string, PendingPermission>();
+  // request_id → pending AskUserQuestion resolver. Parallel map to
+  // `pending` because the resolved value shape is different (structured
+  // answers vs allow/deny) and keeping them separate avoids a tagged
+  // union at every callsite.
+  const pendingQuestions = new Map<string, PendingQuestion>();
   // conversation_id → AbortController for the in-flight worker on that
   // conversation. Used by the `interrupt` inbound message to stop a
   // single turn without taking down the whole daemon. Entry is created
@@ -168,6 +200,44 @@ export function startServer(opts: ServerOptions): ServerHandle {
       type: "status",
       conversation_id,
       state,
+    });
+  }
+
+  /** Park on a PreToolUse hook's request for the user to answer the
+   * AskUserQuestion the model just invoked. The caller already created
+   * the DB row + broadcast the request to subscribers (worker.ts owns
+   * those side effects so the timing matches the tool_use pill); this
+   * function ONLY owns the resolver promise. On timeout we mark the row
+   * `expired` and resolve with empty answers so the hook returns a
+   * sensible reason string (Claude reads "user did not answer in time"
+   * and decides what to do next). */
+  function awaitQuestion(req: {
+    request_id: string;
+    conversation_id: string;
+  }): Promise<{
+    answers: Record<string, string>;
+    annotations?: Record<string, { preview?: string; notes?: string }>;
+  }> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const slot = pendingQuestions.get(req.request_id);
+        if (!slot) return;
+        pendingQuestions.delete(req.request_id);
+        log(
+          "warn",
+          `question ${req.request_id} timed out after ${permissionTimeoutMs}ms; auto-expire`,
+        );
+        try { registry.expireQuestionRequest(req.request_id); } catch {}
+        slot.resolve({ answers: {} });
+        void reject;
+      }, permissionTimeoutMs);
+
+      pendingQuestions.set(req.request_id, {
+        conversation_id: req.conversation_id,
+        resolve,
+        reject,
+        timer,
+      });
     });
   }
 
@@ -269,6 +339,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
         semaphore,
         abortSignal: composedSignal,
         awaitPermission,
+        awaitQuestion,
         log,
       });
     } catch (err) {
@@ -325,6 +396,37 @@ export function startServer(opts: ServerOptions): ServerHandle {
       set.add(ws);
     }
     log("debug", `socket subscribed to ${msg.conversation_ids.length} ids`);
+  }
+
+  function handleQuestionResponse(
+    _ws: ServerWebSocket<SocketData>,
+    msg: QuestionResponseMessage,
+  ): void {
+    const slot = pendingQuestions.get(msg.request_id);
+
+    // Persist regardless — keeps an audit trail even if the resolver map
+    // has already been cleared (timeout, duplicate response, etc.).
+    const row = registry.resolveQuestionRequest(msg.request_id, {
+      answers: msg.answers,
+      annotations: msg.annotations,
+    });
+
+    if (!slot) {
+      if (!row) {
+        log("warn", `question_response for unknown request ${msg.request_id}`);
+      } else {
+        log("info", `question ${msg.request_id} late response`);
+      }
+      return;
+    }
+
+    clearTimeout(slot.timer);
+    pendingQuestions.delete(msg.request_id);
+    slot.resolve({
+      answers: msg.answers,
+      ...(msg.annotations ? { annotations: msg.annotations } : {}),
+    });
+    log("info", `question ${msg.request_id} answered`);
   }
 
   function handlePermissionResponse(
@@ -397,6 +499,9 @@ export function startServer(opts: ServerOptions): ServerHandle {
           case "permission_response":
             handlePermissionResponse(ws, msg);
             return;
+          case "question_response":
+            handleQuestionResponse(ws, msg);
+            return;
           case "interrupt":
             handleInterrupt(ws, msg);
             return;
@@ -426,6 +531,16 @@ export function startServer(opts: ServerOptions): ServerHandle {
         clearTimeout(slot.timer);
         slot.resolve("deny");
         pending.delete(id);
+      }
+      // Drain any pending AskUserQuestion awaiters as empty answers so
+      // the hook returns and the worker can wind down cleanly. The DB
+      // rows get marked 'expired' so a future dashboard sees the right
+      // resolution rather than a phantom pending entry.
+      for (const [id, slot] of pendingQuestions) {
+        clearTimeout(slot.timer);
+        try { registry.expireQuestionRequest(id); } catch {}
+        slot.resolve({ answers: {} });
+        pendingQuestions.delete(id);
       }
       server.stop(true);
     },
