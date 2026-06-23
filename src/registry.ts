@@ -28,6 +28,16 @@ export interface CreateConversationInput {
    * (canUseTool relay runs); clients can opt into 'bypassPermissions'
    * to skip the relay entirely. */
   permission_mode?: PermissionMode;
+  /** Which filesystem setting sources the SDK should load for this
+   * conversation. Omit (undefined) for the SDK default (loads all
+   * sources + the user's plugins). Pass an explicit array — e.g. `[]`
+   * for SDK isolation mode — to scope the conversation to only the
+   * mcp_servers it declares. */
+  setting_sources?: string[];
+  /** Tool names (or `mcp__server` prefixes) to remove from the model's
+   * context entirely. Forwarded to the SDK's disallowedTools. Reaches
+   * things settingSources can't, e.g. account-level remote connectors. */
+  disallowed_tools?: string[];
 }
 
 export interface AppendMessageInput {
@@ -128,18 +138,27 @@ export class Registry {
       ? null
       : JSON.stringify(input.mcp_servers);
     const permissionMode: PermissionMode = input.permission_mode ?? "default";
+    const settingSources = input.setting_sources === undefined
+      ? null
+      : JSON.stringify(input.setting_sources);
+    const disallowedTools = input.disallowed_tools === undefined
+      ? null
+      : JSON.stringify(input.disallowed_tools);
 
     this.db.run(
       `INSERT INTO conversations
-         (id, title, model, system_prompt, mcp_servers, sdk_session_id,
-          state, last_activity, created_at, archived, permission_mode)
-       VALUES (?, ?, ?, ?, ?, NULL, 'idle', ?, ?, 0, ?)`,
+         (id, title, model, system_prompt, mcp_servers, setting_sources,
+          disallowed_tools, sdk_session_id, state, last_activity, created_at,
+          archived, permission_mode)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'idle', ?, ?, 0, ?)`,
       [
         id,
         input.title ?? null,
         input.model,
         input.system_prompt ?? null,
         mcp,
+        settingSources,
+        disallowedTools,
         now,
         now,
         permissionMode,

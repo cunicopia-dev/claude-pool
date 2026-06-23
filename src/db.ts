@@ -28,6 +28,8 @@ export interface ConversationRow {
   model: string;
   system_prompt: string | null;
   mcp_servers: string | null; // JSON
+  setting_sources: string | null; // JSON array of SettingSource, or null = SDK default (load all)
+  disallowed_tools: string | null; // JSON array of tool-name / mcp__server prefixes to remove, or null
   sdk_session_id: string | null;
   state: ConversationState;
   last_activity: number;
@@ -159,7 +161,7 @@ export interface RateLimitSnapshotRow {
   observed_at: number;
 }
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 8;
 
 export function openDb(path: string): Database {
   const db = new Database(path, { create: true });
@@ -400,6 +402,35 @@ function migrate(db: Database): void {
         );
         CREATE INDEX idx_question_requests_conversation
           ON question_requests (conversation_id, created_at);
+      `);
+    })();
+  }
+
+  if (current < 7) {
+    // v7: per-conversation settingSources passthrough. NULL = SDK default
+    // (omit the option → load all filesystem settings/plugins, matching
+    // prior behavior). A client that wants isolation passes an explicit
+    // JSON array — e.g. `[]` for SDK isolation mode (no ambient plugins),
+    // and wires the MCP servers it actually wants via mcp_servers.
+    db.transaction(() => {
+      db.exec(`
+        ALTER TABLE conversations
+          ADD COLUMN setting_sources TEXT;
+      `);
+    })();
+  }
+
+  if (current < 8) {
+    // v8: per-conversation disallowedTools passthrough. NULL = unset.
+    // An explicit JSON array of tool names (or `mcp__server` prefixes to
+    // drop a whole server) is forwarded to the SDK's disallowedTools so a
+    // conversation can be scoped below what settingSources can reach —
+    // e.g. removing account-level claude.ai remote connectors that aren't
+    // filesystem settings.
+    db.transaction(() => {
+      db.exec(`
+        ALTER TABLE conversations
+          ADD COLUMN disallowed_tools TEXT;
       `);
     })();
   }

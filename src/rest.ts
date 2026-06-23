@@ -67,12 +67,39 @@ export async function handleRest(
         `permission_mode must be one of ${VALID_PM.join(", ")}`,
       );
     }
+    const VALID_SS = ["user", "project", "local"] as const;
+    let settingSources: string[] | undefined;
+    if (obj.setting_sources !== undefined) {
+      if (
+        !Array.isArray(obj.setting_sources) ||
+        !obj.setting_sources.every(
+          (s) => VALID_SS.includes(s as (typeof VALID_SS)[number]),
+        )
+      ) {
+        return badRequest(
+          `setting_sources must be an array of ${VALID_SS.join(", ")} (use [] for SDK isolation)`,
+        );
+      }
+      settingSources = obj.setting_sources as string[];
+    }
+    let disallowedTools: string[] | undefined;
+    if (obj.disallowed_tools !== undefined) {
+      if (
+        !Array.isArray(obj.disallowed_tools) ||
+        !obj.disallowed_tools.every((s) => typeof s === "string")
+      ) {
+        return badRequest("disallowed_tools must be an array of strings");
+      }
+      disallowedTools = obj.disallowed_tools as string[];
+    }
     const conv = registry.createConversation({
       model: obj.model,
       title: typeof obj.title === "string" ? obj.title : undefined,
       system_prompt:
         typeof obj.system_prompt === "string" ? obj.system_prompt : undefined,
       mcp_servers: obj.mcp_servers,
+      setting_sources: settingSources,
+      disallowed_tools: disallowedTools,
       permission_mode: obj.permission_mode as
         | (typeof VALID_PM)[number]
         | undefined,

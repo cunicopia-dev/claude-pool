@@ -154,6 +154,32 @@ export const sdkWorker: WorkerFn = async (ctx) => {
     // mcp_servers: parse the JSON column, validate it's a record-of-configs
     const mcpServers = parseMcpServers(conv.mcp_servers, ctx.log);
 
+    // setting_sources: NULL → leave the SDK option unset (default: load all
+    // filesystem settings + the user's plugins). An explicit JSON array
+    // (including `[]` for isolation) is forwarded verbatim so the
+    // conversation only sees the mcp_servers it declares.
+    let settingSources: string[] | undefined;
+    if (conv.setting_sources != null) {
+      try {
+        const parsed = JSON.parse(conv.setting_sources);
+        if (Array.isArray(parsed)) settingSources = parsed as string[];
+      } catch (e) {
+        ctx.log("warn", "setting_sources: invalid JSON, ignoring:", e);
+      }
+    }
+
+    // disallowed_tools: NULL → unset. Explicit JSON array → forwarded to the
+    // SDK so those tools (or whole `mcp__server` prefixes) are removed.
+    let disallowedTools: string[] | undefined;
+    if (conv.disallowed_tools != null) {
+      try {
+        const parsed = JSON.parse(conv.disallowed_tools);
+        if (Array.isArray(parsed)) disallowedTools = parsed as string[];
+      } catch (e) {
+        ctx.log("warn", "disallowed_tools: invalid JSON, ignoring:", e);
+      }
+    }
+
     // canUseTool: bridge each call to the permission relay. Persist a row,
     // broadcast permission_request, await the resolver — return shape the
     // SDK expects.
@@ -350,6 +376,7 @@ export const sdkWorker: WorkerFn = async (ctx) => {
       ...(conv.model ? { model: conv.model } : {}),
       ...(conv.sdk_session_id ? { resume: conv.sdk_session_id } : {}),
       ...(mcpServers ? { mcpServers } : {}),
+      ...(settingSources !== undefined ? { settingSources: settingSources as ("user" | "project" | "local")[] } : {}),
     };
 
     const iter = sdkQuery({
